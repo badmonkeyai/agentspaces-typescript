@@ -33,6 +33,7 @@ import { Peer } from "../src/peer.js";
 import { Space, Template, entry } from "../src/space.js";
 import * as wire from "../src/wire.js";
 import type { Dict } from "../src/wire.js";
+import { parseInstantMillis } from "../src/identity.js";
 import "../src/node/index.js";
 
 const GROUP = "zTypeScriptLayer4";
@@ -217,6 +218,44 @@ test("semantic queries rank cards locally and fetch them remotely", async () => 
   }
 });
 
+test("a card is never issued before its agent's certificate", async () => {
+  // SPEC §6.1: a card's certificate covers the card's issue instant. A card published in the same second as its
+  // agent's certificate takes the certificate's instant instead of the second rounded down (Java drops it otherwise).
+  const [a] = fleet() as [NetPeer, NetPeer];
+  const agent = a.identity.renewingSubordinate("researcher", "PT24H");
+  const bound = new Binder(a, { agent }).bind(new Researcher());
+  try {
+    const card = bound.card as Dict;
+    const certificate = card["agentCertificate"] as Dict;
+    assert.ok(parseInstantMillis(card["issued"]) >= parseInstantMillis(certificate["issued"]),
+      `card issued ${String(card["issued"])} predates its certificate ${String(certificate["issued"])}`);
+  } finally {
+    await bound.close();
+  }
+});
+
+test("a worker's answer carries its input's reply tag", async () => {
+  // SPEC §10.6, v0.1.39: the binder writes the input's aspace.reply onto the answer; an untagged input's has none.
+  const [a, b] = fleet() as [NetPeer, NetPeer];
+  const bound = new Binder(a).bind(new Researcher());
+  try {
+    const tasks = new Space(b, "tasks");
+    tasks.write(new Task("tagged", 1), "1m", { "aspace.reply": "call-7" });
+    tasks.write(new Task("plain", 1), "1m");
+    const deadline = Date.now() + 15_000;
+    let found = new Map<string, Dict>();
+    while (found.size < 2 && Date.now() < deadline) {
+      b.pullSpace("tasks");
+      found = new Map(tasks.entries(new Template(Finding), 10).map((e) => [e.value.topic, e.tags]));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(found.get("tagged")?.["aspace.reply"], "call-7");
+    assert.equal(found.get("plain")?.["aspace.reply"], undefined);
+  } finally {
+    await bound.close();
+  }
+});
+
 test("a remote action from a card is invoked through the task space", async () => {
   const [a, b] = fleet() as [NetPeer, NetPeer];
   const bound = new Binder(a).bind(new Researcher());
@@ -232,6 +271,53 @@ test("a remote action from a card is invoked through the task space", async () =
   } finally {
     await bound.close();
   }
+});
+
+/** A peer whose cache holds the given cards, for listing tests. */
+function cardsPeer(cards: Dict[]): Peer {
+  return { cards: () => cards } as unknown as Peer;
+}
+
+test("an addressed action is listed with its tag and unservable kinds are skipped", () => {
+  // SAA-C-11 (srad/agentspaces-springai-agent.md): an embabel-action that names its space is invocable under the
+  // tag aspace.action=<agent>.<action> (SPEC §10.6); one without a space, and a local action, are not.
+  const card: Dict = { agent: "zPeer/desk", description: "The disruption desk", actions: [
+    { name: "rebook", kind: "embabel-action", space: "desk", consumes: ["com.acme.Task#v1"], produces: ["com.acme.Finding#v1"] },
+    { name: "triage(Task)", kind: "embabel-action", space: "desk", consumes: ["com.acme.Task#v1"], produces: ["com.acme.Report#v1"] },
+    { name: "unplaced", kind: "embabel-action", consumes: ["com.acme.Task#v1"], produces: ["com.acme.Finding#v1"] },
+    { name: "plan", kind: "local", space: "desk", consumes: ["com.acme.Task#v1"], produces: ["com.acme.Finding#v1"] },
+    { name: "research", kind: "take", space: "tasks", consumes: ["com.acme.Task#v1"], produces: ["com.acme.Finding#v1"] },
+  ] };
+  const found = new Map(actions(cardsPeer([card])).map((a) => [a.name, a]));
+  assert.deepEqual([...found.keys()].sort(), ["rebook", "research", "triage(Task)"]);
+  assert.deepEqual(found.get("rebook")!.tags, { "aspace.action": "desk.rebook" });
+  assert.deepEqual(found.get("triage(Task)")!.tags, { "aspace.action": "desk.triage" });
+  assert.deepEqual(found.get("research")!.tags, {});
+});
+
+test("an addressed action is invoked under its tag and answered by reply tag", async () => {
+  // SAA-C-11: the input carries the address and a reply tag; only the addressed worker claims it, and a result
+  // tagged for another call is never taken even when its shared fields match.
+  const [a, b] = fleet() as [NetPeer, NetPeer];
+  const desk = new Space(a, "desk");
+  let seen: Dict = {};
+  const worker = (async () => {
+    const taken = await desk.take(new Template(Task, {}, { "aspace.action": "desk.rebook" }), "1m", "15s");
+    assert.ok(taken, "the addressed worker took the input");
+    const tags = desk.entries(new Template(Task), 100).find((e) => e.entryId === taken.entryId)!.tags;
+    seen = tags;
+    desk.write(new Finding("storm", "decoy"), "1m", { "aspace.reply": "someone-else" });
+    taken.complete(new Finding(taken.value.topic, "rebooked " + taken.value.topic), "1m",
+      { "aspace.reply": tags["aspace.reply"] });
+  })();
+  const action = actions(cardsPeer([{ agent: "zPeer/desk", description: "", actions: [
+    { name: "rebook", kind: "embabel-action", space: "desk", consumes: ["com.acme.Task#v1"], produces: ["com.acme.Finding#v1"] },
+  ] }]))[0]!;
+  const result = await invoke(b, action, new Task("storm", 1), { resultType: Finding, timeoutMillis: 15_000 });
+  assert.deepEqual(result, new Finding("storm", "rebooked storm"));
+  await worker;
+  // The input names the calling peer, so only it may cancel or answer the run it starts.
+  assert.equal(seen["aspace.caller-peer"], b.identity.peerId);
 });
 
 @agent("supervisor")

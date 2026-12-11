@@ -246,6 +246,8 @@ test("the host mints its identity once into the key store, takes the lock, and r
     await until(() => service.peer.inbound.size === 1, "the hub sees one connection");
     await until(() => service.peer.members.has(state.peerId), "the hub hears the host");
     assert.equal((service.peer.members.get(state.peerId)!["resourceHints"] as { [k: string]: string })["js.residency"], "resident");
+    assert.equal((service.peer.members.get(state.peerId)!["resourceHints"] as { [k: string]: string })["wire.authz"], undefined,
+      "a host of a legacy group advertises no wire.authz (srad/authorization.md AZ-G-01)");
 
     const second = new ResidentHost({ shared: false, log: null });
     const other = attachPage(second);
@@ -536,3 +538,163 @@ test("page beats and the cadence rule read the monotonic clock: a wall step drop
     assert.equal(inner.pages.size, 0, "a page that stops beating is still dropped after its timeout");
     peer.close();
   });
+
+// ------------------------------------------------------------- the warrants (srad/authorization.md phase 2)
+
+/** Resolves once `condition` holds, asked again on each event `subscribe` delivers; fails at the deadline (no polling). */
+function whenTrue(subscribe: (wake: () => void) => () => void, condition: () => boolean, what: string,
+                  millis = 5000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let off: () => void = () => undefined;
+    const deadline = setTimeout(() => finish(new Error(`${what}: not met within ${millis} ms`)), millis);
+    function finish(error?: Error): void {
+      if (done) {
+        return;
+      }
+      done = true;
+      off();
+      clearTimeout(deadline);
+      if (error === undefined) {
+        resolve();
+      } else {
+        reject(error);
+      }
+    }
+    const check = (): void => queueMicrotask(() => {
+      if (!done && condition()) {
+        finish();
+      }
+    });
+    off = subscribe(check);
+    check();
+  });
+}
+
+test("a host of a warranted group advertises wire.authz=1 and reads the members' aspace:roles hint (AZ-G-07, AZ-J-08)", async () => {
+  const { warrants, instantIso } = await import("@agentspaces/client");
+  type ClientPeer = import("@agentspaces/client").Peer;
+  const founder = Identity.generate();
+  const worker = Identity.generate();
+  const now = Date.now();
+  // The founder (the hub) was launched with a grant it carries in its hint: worker for another peer.
+  const grant = warrants.signGrant({ group: GROUP, subject: warrants.peerSubject(worker.peerId), roles: ["worker"],
+    book: 0, version: 1, issuedAt: `${now}:0:${founder.peerId}`, notBefore: instantIso(now),
+    notAfter: instantIso(now + 24 * 3600 * 1000) }, founder);
+  const service = new ServiceHost(founder, GROUP, {
+    tickMillis: 100, listeners: [{ scheme: "ws", bind: "127.0.0.1:0" }], spaces: ["tasks"], log: null,
+  });
+  service.peer.enableWarrants({ founder: founder.peerId, grants: [warrants.hint([grant])] });
+  await service.start();
+  const seeds = [`ws://${service.addresses.get("ws")}/aspace`];
+  const host = new ResidentHost({ shared: true, log: null });
+  const page = attachPage(host);
+  try {
+    const state = await page.request({ t: "hello", config: { group: GROUP, seeds, database: databaseName(GROUP) + ":authz",
+      tickMillis: 100, authz: { founder: founder.peerId } }, pageId: "p1", active: true }) as HostState;
+    const hostPeer = (host as unknown as { peer: ClientPeer }).peer;
+    assert.ok(hostPeer.warrants !== null, "the host judges by the warrants");
+    const hostHints = (): { [k: string]: string } =>
+      (service.peer.members.get(state.peerId)?.["resourceHints"] ?? {}) as { [k: string]: string };
+    await whenTrue((wake) => service.peer.onMembersChanged(wake), () => hostHints()[warrants.AUTHZ_HINT] === "1",
+      "the hub hears the host's capability hint");
+    assert.equal(hostHints()["js.residency"], "resident");
+    await whenTrue((wake) => hostPeer.warrants!.onChange(wake),
+      () => hostPeer.warrants!.roles(`${worker.peerId}/w`).includes("worker"), "the host reads the founder's roles hint");
+    assert.deepEqual(hostPeer.warrants!.roles(`${worker.peerId}/w`), ["member", "worker"]);
+    // Before the book, the host's own write into a space is refused locally (D27, closed until the book arrives).
+    assert.throws(() => hostPeer.writeEntry("tasks", TASK, { n: 1 }, "resident"), /closed until it arrives \(D27\)/);
+  } finally {
+    await host.stop();
+    await service.stop();
+  }
+});
+
+test("a warranted host serves a closed space only to readers (SPEC §7.5a Read secrecy, D29)", async () => {
+  const { warrants, Peer, parseSeed, spaceIdLocal } = await import("@agentspaces/client");
+  type ClientPeer = import("@agentspaces/client").Peer;
+  const founder = Identity.generate();
+  // The hub holds the closed space and reads nothing of it until the founder grants it read; the founder and the
+  // resident host both dial it, so it is the only member the host could serve the space to.
+  const service = new ServiceHost(Identity.generate(), GROUP, {
+    tickMillis: 100, listeners: [{ scheme: "ws", bind: "127.0.0.1:0" }], spaces: [warrants.SPACE, "ledger", "tasks"],
+    log: null,
+  });
+  service.peer.enableWarrants({ founder: founder.peerId });
+  await service.start();
+  const seeds = [`ws://${service.addresses.get("ws")}/aspace`];
+  const f = new Peer(founder, GROUP);
+  f.enableWarrants({ founder: founder.peerId });
+  f.pullSpace(warrants.SPACE);
+  const host = new ResidentHost({ shared: true, log: null });
+  const page = attachPage(host);
+  const spaceOf = (name: string): string => spaceIdLocal(`${GROUP}/${name}`);
+  const holds = (p: ClientPeer, space: string, topic: string): boolean => [...p.states.values()].some((dto) => {
+    const record = dto["record"] as { spaceId?: string; payload?: Uint8Array } | undefined;
+    return record?.spaceId === spaceOf(space) && record.payload !== undefined
+      && new TextDecoder().decode(record.payload).includes(topic);
+  });
+  /** Wakes on every state a peer folds (chained over any earlier hook), until the returned function unhooks it. */
+  const onFold = (p: ClientPeer) => (wake: () => void): (() => void) => {
+    const previous = p.onState;
+    const hook: typeof p.onState = (dto, before) => {
+      previous?.(dto, before);
+      wake();
+    };
+    p.onState = hook;
+    return () => {
+      if (p.onState === hook) {
+        p.onState = previous;
+      }
+    };
+  };
+  try {
+    await f.connectAny([parseSeed(seeds[0]!)]);
+    const state = await page.request({ t: "hello", config: { group: GROUP, seeds, database: databaseName(GROUP) + ":secrecy",
+      tickMillis: 100, authz: { founder: founder.peerId } }, pageId: "p1", active: true }) as HostState;
+    const hostPeer = (host as unknown as { peer: ClientPeer }).peer;
+    hostPeer.pullSpace(warrants.SPACE);
+    hostPeer.pullSpace("ledger");
+    hostPeer.pullSpace("tasks");
+    f.warrants!.writeBook({
+      defaultPosture: "guarded",
+      roles: { keeper: { say: "Keeps the ledger", grants: ["read ledger", "write ledger own"] },
+        reporter: { say: "Reads the ledger", grants: ["read ledger"] } },
+      spaces: { ledger: { posture: "closed" }, tasks: { posture: "guarded" } },
+    });
+    f.warrants!.grant(warrants.peerSubject(state.peerId), ["keeper"]);
+    const counts = (p: ClientPeer): boolean => p.warrants!.index.grant(warrants.peerSubject(state.peerId), Date.now()) !== null;
+    await whenTrue((wake) => hostPeer.warrants!.onChange(wake), () => counts(hostPeer), "the host counts its grant");
+    await whenTrue((wake) => service.peer.warrants!.onChange(wake), () => counts(service.peer), "the hub counts it");
+    const hub = service.peer.identity.peerId;
+    assert.equal(hostPeer.servingTo("space:ledger", hub), "NONE", "the hub neither reads nor writes the ledger");
+    assert.equal(hostPeer.servingTo("space:tasks", hub), "FULL", "a guarded space is served to everyone");
+
+    // The host writes into the closed space, then into a guarded one on the same link: the second arriving at the hub
+    // proves the first would have arrived before it, had it been sent.
+    const skipped = hostPeer.pushesSkipped;
+    hostPeer.writeEntry("ledger", TASK, { topic: "closed-secret" }, "resident");
+    assert.ok(hostPeer.pushesSkipped > skipped, "the push of the closed stream is left out toward the hub");
+    hostPeer.writeEntry("tasks", TASK, { topic: "guarded-hello" }, "resident");
+    await whenTrue(onFold(service.peer), () => holds(service.peer, "tasks", "guarded-hello"), "the guarded entry lands");
+    service.peer.antiEntropyWith(state.peerId); // a round of the hub's: the host's answer leaves the ledger out
+    hostPeer.antiEntropyWith(hub);
+    hostPeer.writeEntry("tasks", TASK, { topic: "after-rounds" }, "resident");
+    await whenTrue(onFold(service.peer), () => holds(service.peer, "tasks", "after-rounds"), "the rounds are past");
+    assert.equal(holds(service.peer, "ledger", "closed-secret"), false, "PREVENTED: the non-reader holds nothing of it");
+    assert.equal(holds(f, "ledger", "closed-secret"), false, "and nothing crossed it to the founder");
+
+    // A grant of read to the hub starts the flow: one round of the hub's carries the host's entry.
+    f.warrants!.grant(warrants.peerSubject(hub), ["reporter"]);
+    const hubReads = (p: ClientPeer): boolean => p.warrants!.index.peerReads(hub, "ledger", Date.now());
+    await whenTrue((wake) => hostPeer.warrants!.onChange(wake), () => hubReads(hostPeer), "the host counts the hub's read");
+    await whenTrue((wake) => service.peer.warrants!.onChange(wake), () => hubReads(service.peer), "the hub counts it");
+    assert.equal(hostPeer.servingTo("space:ledger", hub), "FULL");
+    service.peer.antiEntropyWith(state.peerId);
+    await whenTrue(onFold(service.peer), () => holds(service.peer, "ledger", "closed-secret"), "the reader gets the entry");
+  } finally {
+    f.close();
+    await host.stop();
+    await service.stop();
+  }
+});

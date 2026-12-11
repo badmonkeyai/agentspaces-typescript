@@ -26,7 +26,8 @@ export { Aggregate, Settle } from "./aggregate.js";
 export type { Estimate, Mode } from "./aggregate.js";
 export { HashingEmbedder, Semantic, cosine, javaHash, textOf } from "./semantic.js";
 export type { Match } from "./semantic.js";
-export { actions, invoke, sharedFields } from "./remote.js";
+export { ACTION_TAG, CALLER_PEER_TAG, EMBABEL_ACTION, REPLY_TAG, TAKE, actions, addressTags, invoke, sharedFields }
+  from "./remote.js";
 export type { RemoteAction } from "./remote.js";
 export { OrderedLog, ORDERED_LOG_TYPE, claimCommand, clientSubmitFrame } from "./ordered.js";
 export type { LogMember } from "./ordered.js";

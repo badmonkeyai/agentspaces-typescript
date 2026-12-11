@@ -157,3 +157,82 @@ await until(() => receipts.readAll(new Template(Finding), 10).length === 3, 30_0
 const confirmed = [...clerks[0].confirmed, ...clerks[1].confirmed].sort();
 assert.deepEqual(confirmed, ["o-1", "o-2", "o-3"]);               // each order once, fleet-wide
 ```
+
+## 4. Call a model, keep a conversation, serve a model
+
+The fleet model service lets a peer with no model key call a model that
+another peer serves. The session log keeps a conversation that every client
+reads: Spring AI, LangChain4j, Groovy, Clojure, Python, Rust, Ruby and this
+one. Both live in `models` (`import { models } from "@agentspaces/client"`, or
+`src/models/` in this repository). The records are the Java ones, under the
+Java schema names, so a Java model server answers a TypeScript call and the
+reverse. The snippets below are condensed from `test/model-wire.test.ts`,
+which runs them on scripted models over the in-memory transport.
+
+**Serve a model.** A model is a function. It gets the messages, options and
+tools, and answers with text, an answer object, or an async generator of
+deltas. The server takes each `ModelRequest` for a model it names, writes the
+answer, and never runs tools: tool calls go back to the caller.
+
+```ts
+const server = new ModelServer(servingPeer, {
+  models: {
+    thinker: ({ messages }) => ({
+      text: `heard: ${lastUserText(messages)}`,
+      reasoning: [{ text: "weighed it", payload: { provider: "scripted", kind: "signature", data: "sig-1" } }],
+      usage: [3, 5, 8],
+    }),
+    storyteller: async function* ({ signal }) {     // a stream; `signal` aborts on a cancel
+      yield { reasoning: "planning " };
+      yield "Once ";
+      yield { text: "upon a time", usage: [2, 4, 6], finishReason: "STOP" };
+    },
+  },
+}).start();
+```
+
+**Call a model.** `chat` writes the request and waits for the answer. A reply
+is a message too: hand it back in the next call and its reasoning goes with
+it, provider signature included, so a model that signs its thinking can
+continue.
+
+```ts
+const service = new Models(callingPeer, { model: "thinker" });
+const reply = await service.chat(["Which way to Basel?"]);
+reply.text;                     // "heard: Which way to Basel?"
+reply.reasoning[0].payload;     // { provider: "scripted", kind: "signature", data: "sig-1" }
+await service.chat(["Which way to Basel?", reply, "And after that?"]);
+```
+
+**Stream.** `stream` answers at once. Iterate it for the deltas, and await
+`reply` for the whole answer. A delta of kind `restart` means the serving peer
+died and another took the request: drop what you showed so far. `cancel()`
+tells the server to stop.
+
+```ts
+const stream = service.stream(["Tell me a story"], { model: "storyteller" });
+for await (const delta of stream) {
+  if (delta.kind === "text") process.stdout.write(delta.text);
+}
+const whole = await stream.reply;   // "Once upon a time", with its usage
+```
+
+**Keep a conversation.** `Sessions` appends messages under the session's lock,
+as the Java stores do. `turn` sends the history plus your new lines to a
+model and appends both. `messages` reads the active view: after a Java store
+compacts the log, you see what it kept.
+
+```ts
+const sessions = new Sessions(peer, { agentName: "desk" });
+await sessions.append("trip-42", ["Which way to Basel?", { role: "assistant", text: "By train." }]);
+const { reply, seqs } = await sessions.turn("trip-42", "thinker", ["Which is faster?"]);
+sessions.messages("trip-42");   // five messages, the reply's reasoning included
+await sessions.delete("trip-42");
+```
+
+The defaults are the Java ones: the space `model-requests` for models, the
+space `conversations` for sessions, and a 24 hour session TTL. By default a
+call takes an answer from any member of the group. Pass `trust: (issuer, model)
+=> ...` to `Models` to narrow that. `demo/model-wire-peer.ts` is the peer the
+cross-language test drives: `node build/demo/model-wire-peer.js <seed
+host:port> <founding>`.

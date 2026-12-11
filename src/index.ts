@@ -60,6 +60,11 @@ export type { InviteJoined, SpillStore } from "./peer.js";
 export { AE_HINT, AE_LEVEL, COLLECTED_ACK_HOLD_MILLIS, HASHES_HINT, HORIZON_HINT, HORIZON_LEVEL, PROBE_HASH_STREAMS,
   collectable, horizonKindOf } from "./peer.js";
 export type { Form, ReplicationOptions } from "./peer.js";
+// The warrants of a warranted group (SPEC §7.5a, srad/authorization.md phase 2): roles, postures, permissions, the
+// role book and grants, the roles hint, and the judge a replica asks per entry.
+export { SpaceAdmissionError } from "./peer.js";
+import * as warrants from "./warrants.js";
+export { warrants };
 import * as trie from "./trie.js";
 export { trie };
 import * as audit from "./audit.js";
@@ -81,6 +86,9 @@ export { GLOBAL_KEY, REDUCE_KEY_TAG, REDUCE_TAG, STEPS_TAG, ReduceBinding, curre
 export type { ReduceConfig } from "./reduce.js";
 import * as capabilities from "./capabilities/index.js";
 export { capabilities };
+// The fleet model service and session log (srad/model-wire-clients.md MW-01 to MW-07).
+import * as models from "./models/index.js";
+export { models };
 import * as pdt from "./pdt/index.js";
 export { pdt };
 export { Pdt } from "./pdt/index.js";

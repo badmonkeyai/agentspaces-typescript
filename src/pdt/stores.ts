@@ -162,12 +162,30 @@ export class Stores {
   }
 
   /**
+   * The kind of a root this peer can pin, as the Java facade reads it (the content packs store test of 2026-12-08): a
+   * dag-cbor root is a tree; a raw root is an artifact when a manifest names it, else a tree of one node when this peer's
+   * store holds it (a PDT blob of one chunk has the chunk's raw CID as its root). The pin says which, and stores follow it.
+   */
+  kindOf(root: string): string {
+    if (cids.parse(root).codec === cids.DAG_CBOR) {
+      return KIND_TREE;
+    }
+    if (this.exchange.content.manifestOf(root) !== null) {
+      return KIND_ARTIFACT;
+    }
+    if (this.exchange.store.complete(root)) {
+      return KIND_TREE;
+    }
+    throw new Error(`no manifest for artifact root ${root}, and no node of that root in this peer's store`);
+  }
+
+  /**
    * Chooses stores for a root and writes the pin (P2-S-11, P2-C-01): a tree this peer holds complete, which it then holds
    * so the stores can fetch it, or an artifact whose manifest it knows. Stores whose live receipts name the root come
    * first and need no room, so writing the same root again renews its lease (P2-S-04). Throws when no store fits.
    */
-  storeFor(root: string, need: Omit<Need, "bytes" | "sealed">, leaseSeconds: number): Pinning {
-    const tree = cids.parse(root).codec === cids.DAG_CBOR;
+  storeFor(root: string, need: Omit<Need, "bytes" | "sealed">, leaseSeconds: number, kind?: string): Pinning {
+    const tree = (kind ?? this.kindOf(root)) === KIND_TREE;
     let bytes = 0;
     let sealed: boolean;
     const store = this.exchange.store;
@@ -178,7 +196,8 @@ export class Stores {
       for (const cid of store.reachable(root)) {
         bytes += store.get(cid)?.length ?? 0;
       }
-      sealed = kindOf(store.get(root)!, root) === KIND_SN;
+      // a raw root is one chunk, never a sealed node (those are dag-cbor)
+      sealed = cids.parse(root).codec === cids.DAG_CBOR && kindOf(store.get(root)!, root) === KIND_SN;
       this.exchange.holdTree(root);
     } else {
       const manifest = this.exchange.content.manifestOf(root);

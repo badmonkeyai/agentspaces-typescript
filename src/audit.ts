@@ -111,6 +111,15 @@ export interface AuditHost {
   random(): number;
   /** Where a refusal is logged, once per member and reason. */
   log?(message: string): void;
+  /**
+   * Read secrecy (SPEC §7.5a, D29): whether a stream is served `FULL` to a member. The audit answers, descends and
+   * fetches a stream only with members it is served to both ways. Absent, every stream is served to everyone.
+   */
+  serves?(stream: string, member: string): boolean;
+  /** Whether this member collects a drop box's own entries from a member on a stream (D29b). */
+  collects?(stream: string, member: string): boolean;
+  /** Counts a request the audit refused because the stream is not served to its sender (D29). */
+  withheld?(member: string, stream: string): void;
 }
 
 /** One fetch body sent: its partner, its stream and ids, and when it went. */
@@ -566,6 +575,17 @@ export class TrieAudit {
       const trie = this.host.trieFor(stream);
       if (trie === undefined) {
         continue; // a stream this member does not hold says nothing to it
+      }
+      if (this.host.serves !== undefined && !this.host.serves(stream, from)) {
+        const root = nodes.some((n) => n.count === undefined && n.path.length === 0);
+        if (root && this.openedWith(from) && (this.host.collects?.(stream, from) ?? false)) {
+          // D29b: a drop box's writer that reads its stream as audited answered this member's opening with its root;
+          // this member pulls the writer's own entries by the text form, with acknowledgements
+          fallback.push(stream);
+          continue;
+        }
+        this.host.withheld?.(from, stream); // D29: no node, line or fetch of a stream the sender may not read
+        continue;
       }
       if (trie === null) {
         // The partner audits the stream and this member keeps the text digest alone, so the opening's hashes were
@@ -1119,7 +1139,8 @@ export class TrieAudit {
         if (w.dueAt > now) {
           continue;
         }
-        const next = members.find((member) => !w.asked.has(member));
+        // D29: an id is never asked of a member the stream is not served to
+        const next = members.find((member) => !w.asked.has(member) && (this.host.serves?.(stream, member) ?? true));
         if (next === undefined) {
           w.parkedAt = now;
           w.asked.clear();

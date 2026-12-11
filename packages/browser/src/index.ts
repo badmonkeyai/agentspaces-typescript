@@ -37,4 +37,4 @@ export {
 } from "./host.js";
 export type { ResidentHostOptions } from "./host.js";
 export { lockName, identityLockName, databaseName, agentKeyName, packMap, unpackMap, PEER_KEY, PEER_PUB, SNAPSHOT } from "./protocol.js";
-export type { ContentConfig, HostConfig, HostState, WireEntry, WireManifest, WireProgress, PortLike, Request, Answer, Push } from "./protocol.js";
+export type { AuthzConfig, ContentConfig, HostConfig, HostState, WireEntry, WireManifest, WireProgress, PortLike, Request, Answer, Push } from "./protocol.js";

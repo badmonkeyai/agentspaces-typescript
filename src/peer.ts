@@ -27,7 +27,7 @@
  */
 
 import * as beacon from "./beacon.js";
-import { compare as compareBytes, equals, fromBase64, toHex, utf8 } from "./bytes.js";
+import { compare as compareBytes, equals, fromBase64, fromHex, toHex, utf8 } from "./bytes.js";
 import { cryptoPort } from "./crypto.js";
 import { CborDouble, CborValue, canonicalMap, dumps, loads, readDocument } from "./cbor.js";
 import type { Pdt } from "./pdt/index.js";
@@ -38,6 +38,7 @@ import * as revocation from "./revocation.js";
 import * as serving from "./serving.js";
 import { SESSION_HELLO_MAX_AGE_MILLIS, SESSION_HINT, Session, parseSessionHello } from "./session.js";
 import * as social from "./social.js";
+import * as warrants from "./warrants.js";
 import * as wire from "./wire.js";
 import type { Dict } from "./wire.js";
 import { DIALER_PACKAGES, Dialer, FrameChannel, defaultDialers } from "./transport.js";
@@ -147,6 +148,18 @@ export const RECORDLESS_HINT = "wire.recordless";
 export const MAX_PENDING_RECORDLESS = 1024;
 
 /**
+ * A local act a warranted group's role book refuses (SPEC §7.5a; srad/authorization.md AZ-E-01, AZ-G-07): the write,
+ * take or completion is refused here before anything is sent, and the message names the missing permission, the roles
+ * that hold it, the posture and the book, as Java's SpaceAdmissionException does.
+ */
+export class SpaceAdmissionError extends Error {
+  constructor(message: string, readonly space: string, readonly agent: string) {
+    super(message);
+    this.name = "SpaceAdmissionError";
+  }
+}
+
+/**
  * The hint of the hashed anti-entropy round (SPEC v0.1.17 §5.3): a round toward a member that carries it opens with a
  * hash per stream and sends the full text only for the streams that differ.
  */
@@ -176,6 +189,10 @@ export const PULL_CONTINUATIONS_MAX = 64;
 export const COLLECTED_ACK_HOLD_MILLIS = horizon.LAPSED_GRACE_MILLIS;
 /** The anti-entropy form a round toward a member takes, read from its current card. */
 export type Form = "ae" | "hashes" | "text";
+
+/** The SHA-256 of an empty text digest: what a drop box's collector opens with for its stream (D29b). */
+export const EMPTY_DIGEST_HASH: Uint8Array =
+  fromHex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
 /**
  * The replication settings a host reads from its options (srad/replication-by-entry.md §7.2): `audit` advertises
  * `wire.ae=2` and uses the audit toward members that carry it (on by default), `auditBudget` is the bytes this member
@@ -977,6 +994,693 @@ export class Peer {
     return typeof ad?.["issuer"] === "string" ? ad["issuer"] : null;
   }
 
+  // ------------------------------------------------------------------ the warrants (SPEC §7.5a, srad/authorization.md)
+
+  /**
+   * The warrants of this peer's group when it is warranted ({@link enableWarrants}); null in a legacy group, which
+   * judges nothing by them, carries no `wire.authz=1`, and whose wire is untouched.
+   */
+  warrants: warrants.Warrants | null = null;
+  /** The digest lines of states and claims the warrants refused on evidence that may be late (AZ-J-07). */
+  private readonly admissionAcks = new Set<string>();
+  /** Times the refusals above were forgotten because the warrants moved, so anti-entropy offers them again. */
+  admissionReconsidered = 0;
+  /** Whether {@link selfAd} is building, so a hint change it causes does not advertise from inside it. */
+  private buildingSelfAd = false;
+  /** SpaceIds of the space names this peer resolved, so a judgement names its space without hashing each time. */
+  private readonly spaceIdNames = new Map<string, string>();
+
+  /**
+   * Makes this peer judge its group by the warrants (SPEC §7.5a; srad/authorization.md AZ-G-07), as Java's
+   * `GroupWarrants` does for a group configured `authz.mode: warrants`: it attaches the reserved space `warrants`,
+   * reads the books and grants held there and the members' `aspace:roles` hints, proves the `delegation:` subjects
+   * members' delegated credentials name under `aspace:join` (and `credentialHints`), carries its own grants (the
+   * `grants` a launcher handed it) in its hint, refuses locally a write, take or completion the book refuses, and as a
+   * replica judges every inbound record, claim, completion and renewal per entry, closed until the book arrives (D27).
+   * Call it before connecting, so the first self-advertisement carries the hint. The founder, which roots every right,
+   * is the verified founding's issuer (join by GroupID) unless `founder` names it.
+   */
+  enableWarrants(options: warrants.WarrantsOptions = {}): warrants.Warrants {
+    if (this.warrants !== null) {
+      return this.warrants;
+    }
+    const founder = options.founder ?? this.founderId();
+    if (founder === null) {
+      throw new Error("a warranted group roots every right at its founder: join by GroupID (a signed founding) "
+        + "or name the founder");
+    }
+    const bound = new warrants.Warrants({
+      identity: this.identity,
+      group: this.group,
+      now: () => this.now(),
+      peerRevoked: (peer) => this.revocations.peerRevoked(peer),
+      delegationRevoked: (hash) => this.revocations.credentials.has(`JOIN_CREDENTIAL:${toHex(hash)}`),
+      writeWarrantsEntry: (type, value, leaseMillis) => this.writeEntry(warrants.SPACE, type, value, "warrants", leaseMillis),
+    }, founder, options);
+    this.warrants = bound;
+    this.joinSpace(warrants.SPACE);
+    // GroupWarrants.attach: the books and grants already held count by their signers' standing.
+    const now = this.now();
+    for (const dto of this.states.values()) {
+      const record = dto["record"] as Dict | undefined;
+      if (record === undefined || this.spaceNameOfId(record["spaceId"]) !== warrants.SPACE || !present(dto)) {
+        continue;
+      }
+      const value = warrants.decodeWarrantsValue(record["type"], this.payloadOf(dto));
+      if (value instanceof warrants.RoleBook) {
+        bound.index.offerBook(value, now);
+      } else if (value instanceof warrants.RoleGrant) {
+        bound.index.offerGrant(value, now);
+      }
+    }
+    for (const [issuer, ad] of this.members) {
+      const hints = ad["resourceHints"];
+      if (hints !== null && typeof hints === "object" && !Array.isArray(hints)) {
+        bound.onHints(issuer, hints as Dict);
+      }
+    }
+    bound.proveOwn(this.resourceHints);
+    bound.index.onChange(() => this.reconsiderRefused());
+    bound.index.onChange(() => this.servingMoved()); // D29: a member newly served gets a targeted round
+    for (const dto of this.states.values()) {
+      // D29d: the payloads entries held before the warrants reference are served as their spaces are
+      const space = this.spaceNameOfId((dto["record"] as Dict | undefined)?.["spaceId"]);
+      if (space !== null) {
+        this.bindPayload((dto["record"] as Dict)["payloadRef"], `space:${space}`);
+      }
+    }
+    bound.onHintChange(() => {
+      if (!this.buildingSelfAd && this.connected()) {
+        this.introduce(); // the hint moved: members hear it now rather than at the next re-lease
+      }
+    });
+    return bound;
+  }
+
+  /** The name of a space of this group from its SpaceId: `warrants`, a space this peer joined, or one the book names. */
+  private spaceNameOfId(spaceId: unknown): string | null {
+    if (typeof spaceId !== "string") {
+      return null;
+    }
+    const known = this.spaceIdNames.get(spaceId);
+    if (known !== undefined) {
+      return known;
+    }
+    const candidates = [warrants.SPACE, ...this.joinedSpaces, ...(this.warrants?.book()?.spaces.keys() ?? [])];
+    for (const name of candidates) {
+      const id = wireSpaceId(this.group, name);
+      if (!this.spaceIdNames.has(id)) {
+        this.spaceIdNames.set(id, name);
+      }
+      if (id === spaceId) {
+        return name;
+      }
+    }
+    return null;
+  }
+
+  /** What this replica knows of one held entry for a judgement (SpaceAdmission.EntryFacts). */
+  private factsOf(dto: Dict | undefined): warrants.EntryFacts {
+    const record = dto?.["record"] as Dict | undefined;
+    if (dto === undefined || record === undefined) {
+      return { kind: null, owner: null, tags: {}, value: () => null };
+    }
+    const tags = record["tags"];
+    return {
+      kind: typeof record["type"] === "string" ? record["type"] : null,
+      owner: typeof record["issuer"] === "string" ? record["issuer"] : null,
+      tags: tags !== null && typeof tags === "object" && !Array.isArray(tags) ? tags as Dict : {},
+      value: () => warrants.decodeWarrantsValue(record["type"], this.payloadOf(dto)),
+    };
+  }
+
+  /**
+   * SPEC §7.5 under the warrants, as Java's ReplicatedSpace.admitsState: the actor of the transition an inbound state
+   * carries must be admitted. A new entry needs its issuer admitted to write; a completion of a held entry needs the
+   * claim holder admitted to take that entry; a renewal (a newer lease stamp) needs the issuer admitted to write
+   * again; a state already known and a withdrawal pass. A refusal that may be late evidence is acknowledged in the
+   * digest until the warrants move; a forged book or grant is dropped unacknowledged (Java strikes its writer).
+   */
+  private admitsWarranted(dto: Dict, record: Dict): boolean {
+    const bound = this.warrants!;
+    const entryId = String(record["entryId"]);
+    let actor = String(record["issuer"]);
+    let scope: warrants.Scope = "WRITE";
+    let judged: Dict = dto;
+    const local = this.states.get(entryId);
+    if (local !== undefined) {
+      if (dto["completed"] && !local["completed"]) {
+        const claim = this.claims.get(entryId)?.["claim"] as Dict | undefined;
+        if (claim === undefined) {
+          return false; // verifyState guarantees a holder; defensive
+        }
+        actor = String(claim["holder"]);
+        scope = "TAKE";
+        judged = local; // the entry the holder took, as this replica holds it
+      } else if (dto["completed"] || wire.compareHlc(dto["leaseStamp"], local["leaseStamp"]) <= 0) {
+        return true; // already-known state, or a withdrawal: no privilege
+      }
+    }
+    const now = this.now();
+    const space = this.spaceNameOfId(record["spaceId"]);
+    if (space === null) {
+      bound.index.refusals.refused("?", scope === "TAKE" ? warrants.TAKE : warrants.WRITE, "unknown-space",
+        `the space ${String(record["spaceId"])} is not one this replica joined`);
+      return false; // judged once its space is joined and anti-entropy offers it again
+    }
+    const facts = this.factsOf(judged);
+    if (bound.admitsEntry(actor, scope, space, facts, now)) {
+      return true;
+    }
+    if (!bound.strikesOnRefusal(actor, space, facts, now)) {
+      this.acknowledgeAdmission(`e:${entryId}=${serving.stateHash(dto)}`, () => this.acknowledge(dto, record));
+    }
+    return false;
+  }
+
+  /** Acknowledges a refusal of the warrants in the digest (`acknowledge` names it) and keeps it for reconsideration. */
+  private acknowledgeAdmission(line: string, acknowledge: () => void): void {
+    acknowledge();
+    if (!this.refusedAck.has(line)) {
+      return;
+    }
+    if (this.admissionAcks.size >= 2 * MAX_REFUSED_ACK) {
+      for (const held of [...this.admissionAcks]) {
+        if (!this.refusedAck.has(held)) {
+          this.admissionAcks.delete(held); // the cap and the sweep let the others go
+        }
+      }
+    }
+    this.admissionAcks.add(line);
+  }
+
+  /**
+   * ReplicatedSpace.reconsiderRefused (AZ-J-07): the warrants moved (a book or grant counts, a grant became live or
+   * lapsed, a delegation was proved or expired), so every refusal they acknowledged is forgotten, anti-entropy offers
+   * those states and claims again, and each is judged on the new evidence.
+   */
+  private reconsiderRefused(): void {
+    if (this.admissionAcks.size === 0) {
+      return;
+    }
+    for (const line of this.admissionAcks) {
+      this.refusedAck.delete(line);
+    }
+    this.admissionAcks.clear();
+    this.admissionReconsidered += 1;
+  }
+
+  /** Refuses a local act the warrants refuse, naming why (ReplicatedSpace.requireEntryAdmitted). */
+  private requireEntryAdmitted(actor: string, operation: string, scope: warrants.Scope, space: string,
+                               facts: warrants.EntryFacts): void {
+    const bound = this.warrants;
+    if (bound === null) {
+      return;
+    }
+    const now = this.now();
+    if (!bound.admitsEntry(actor, scope, space, facts, now)) {
+      throw new SpaceAdmissionError(`agent ${actor} is not admitted to ${operation} on space '${space}': `
+        + bound.explainEntry(actor, scope, space, facts, now), space, actor);
+    }
+  }
+
+  // ------------------------------------------------- read secrecy (SPEC §7.5a "Read secrecy", §5.3 "Gated streams")
+
+  /*
+   * srad/authorization.md D29 as Java's GossipBus, ReplicatedSpace and PeerNode build it: a holder serves a `closed`
+   * space only to a peer that reads it. Every path where this peer serves a space's state to another member asks
+   * {@link servingTo}; every local read judges the agent doing it. A legacy group (no warrants) asks nothing, and every
+   * space that is not `closed` is served `FULL` to everyone, so neither changes a byte on the wire.
+   */
+
+  private readonly withheldCounts = new Map<string, number>();
+  private readonly withheldStreams = new Map<string, number>();
+  private readonly withheldLogged = new Set<string>();
+  /** Pushes (rumors) this peer left out because the stream is not served to the member (GossipBus.pushesSkipped). */
+  pushesSkipped = 0;
+  private readonly unroutableCounts = new Map<string, number>();
+  private readonly unroutableListeners = new Set<(stream: string, target: string) => void>();
+  /** Answers this replica gave a reader as a drop box, each carrying only its own entries (ReplicatedSpace.dropBoxAnswers). */
+  dropBoxAnswers = 0;
+  /** Own entries a reader acknowledged in a drop box, with the state hash each was acknowledged at (D29b). */
+  private readonly dropAcked = new Map<string, string>();
+  /**
+   * D29i: per entry, the join of the states its writer signed (every state that is not completed), the state the writer
+   * itself holds; kept only in a warranted group, forgotten at collection.
+   */
+  private readonly writerStates = new Map<string, Dict>();
+  /** The streams whose entries reference each payload (a block CID or a content root), for {@link servesPayload}. */
+  private readonly payloadStreams = new Map<string, Set<string>>();
+  /** The members served (FULL or COLLECT) per space at the last change of the warrants, for the targeted rounds. */
+  private readonly servedAtEvidence = new Map<string, Set<string>>();
+  private servingCheckQueued = false;
+  /** Where a withheld request is logged, once per member, kind and stream. */
+  onSecrecyLog: ((message: string) => void) | null = null;
+
+  /** Whether any stream may be served other than `FULL` here (GossipBus.gated): only in a warranted group. */
+  gated(): boolean {
+    return this.warrants !== null;
+  }
+
+  /**
+   * GossipBus.servingTo: how a stream is served to a member now. A space this peer holds (joined) answers by the
+   * warrants' serving of the pair; a stream it holds no replica of (a closed space it only relays, a ref's push stream)
+   * by the stream gate, to the space's readers alone (D29c); every other stream, and everything in a legacy group, is
+   * `FULL`. A member this peer cannot name (an unidentified link) is served only what is not `closed`.
+   */
+  servingTo(streamId: string, peer: string | null): warrants.Serving {
+    const bound = this.warrants;
+    if (bound === null) {
+      return "FULL";
+    }
+    const space = warrants.spaceOfStream(streamId);
+    if (space === null) {
+      return "FULL";
+    }
+    const now = this.now();
+    if (peer === null) {
+      return space === warrants.SPACE || bound.posture(space) !== "closed" ? "FULL" : "NONE";
+    }
+    if (streamId.startsWith("space:") && this.joinedSpaces.has(space)) {
+      return bound.serving(this.identity.peerId, peer, space, now);
+    }
+    return bound.streamServing(streamId, peer, now);
+  }
+
+  /** Whether this peer pushes a stream's items (rumors) to a member (D29). */
+  private pushesTo(streamId: string, peer: string | null): boolean {
+    return warrants.servingPushes(this.servingTo(streamId, peer));
+  }
+
+  /** Whether a stream is served `FULL` to a member: always outside a warranted group. */
+  private fullTo(streamId: string, peer: string | null): boolean {
+    return this.warrants === null || this.servingTo(streamId, peer) === "FULL";
+  }
+
+  /**
+   * GossipBus.withhold: counts what a member asked of a stream that was not served to it (D29, AZ-E-04). An honest
+   * member never asks, so each count is a stale view or a member trying a way in. Logged once per member, kind and stream.
+   */
+  private withhold(kind: string, from: string | null, streamId: string): void {
+    this.withheldCounts.set(kind, (this.withheldCounts.get(kind) ?? 0) + 1);
+    this.withheldStreams.set(streamId, (this.withheldStreams.get(streamId) ?? 0) + 1);
+    const key = `${from ?? "?"}|${kind}|${streamId}`;
+    if (!this.withheldLogged.has(key)) {
+      this.withheldLogged.add(key);
+      if (this.withheldLogged.size > 1024) {
+        this.withheldLogged.delete(this.withheldLogged.values().next().value as string);
+      }
+      this.onSecrecyLog?.(`withheld ${kind} of ${streamId} from ${from ?? "?"}: the stream is not served to it `
+        + "(SPEC §7.5a, D29); counted, logged once per member");
+    }
+  }
+
+  /** GossipBus.withheld: what this peer withheld from members, by kind (every kind of {@link warrants.WITHHELD_KINDS}). */
+  withheld(): { [kind: string]: number } {
+    const out: { [kind: string]: number } = {};
+    for (const kind of warrants.WITHHELD_KINDS) {
+      out[kind] = this.withheldCounts.get(kind) ?? 0;
+    }
+    return out;
+  }
+
+  /** GossipBus.withheldByStream, a snapshot. */
+  withheldByStream(): { [stream: string]: number } {
+    return Object.fromEntries([...this.withheldStreams].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  }
+
+  /** GossipBus.unroutableByStream: frames of gated streams no carrier with `read` could take to a reader (D29c). */
+  unroutableByStream(): { [stream: string]: number } {
+    return Object.fromEntries([...this.unroutableCounts].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  }
+
+  /** GossipBus.onUnroutable: hears each frame of a gated stream no relay with `read` could carry to a reader (D29c). */
+  onUnroutable(listener: (stream: string, target: string) => void): () => void {
+    this.unroutableListeners.add(listener);
+    return () => { this.unroutableListeners.delete(listener); };
+  }
+
+  /** GossipBus.unroutable: a reader with no reader link, counted and told, for the platform to raise as a finding. */
+  private unroutable(streamId: string, target: string): void {
+    this.unroutableCounts.set(streamId, (this.unroutableCounts.get(streamId) ?? 0) + 1);
+    this.withhold("relay", target, streamId);
+    for (const listener of [...this.unroutableListeners]) {
+      try {
+        listener(streamId, target);
+      } catch {
+        // a listener's failure is its own
+      }
+    }
+  }
+
+  /** GossipBus.mayRelay: whether a relay may carry a frame of these streams, each served `FULL` to it (D29c). */
+  mayRelay(relay: string | null, streams: Iterable<string>): boolean {
+    for (const stream of streams) {
+      if (this.servingTo(stream, relay) !== "FULL") {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * PeerNode.streamsOf: the streams a frame names (a rumor's stream, the streams of a digest or a pull answer, the
+   * hashes of a probe's answer), read back from the body this peer made; asked only in a warranted group.
+   */
+  private streamsOfFrame(kind: string, body: Uint8Array): Set<string> {
+    const out = new Set<string>();
+    if (kind !== "RUMOR" && kind !== "DIGEST" && kind !== "PULL_RESP" && kind !== "PING" && kind !== "ACK") {
+      return out;
+    }
+    let decoded: Dict | null;
+    try {
+      decoded = wire.decodeBody({ kind, body });
+    } catch {
+      return out;
+    }
+    if (decoded === null) {
+      return out;
+    }
+    const keysOf = (value: unknown): void => {
+      if (value !== null && typeof value === "object" && !Array.isArray(value) && !(value instanceof Uint8Array)) {
+        for (const key of Object.keys(value as Dict)) {
+          out.add(key);
+        }
+      }
+    };
+    if (kind === "RUMOR") {
+      if (typeof decoded["streamId"] === "string") {
+        out.add(decoded["streamId"]);
+      }
+    } else if (kind === "DIGEST") {
+      keysOf(decoded["digests"]);
+      keysOf(decoded["hashes"]);
+      keysOf(decoded["tree"]);
+      keysOf(decoded["ids"]);
+      if (Array.isArray(decoded["want"])) {
+        for (const stream of decoded["want"]) {
+          out.add(String(stream));
+        }
+      }
+    } else if (kind === "PULL_RESP") {
+      keysOf(decoded["deltas"]);
+      keysOf(decoded["remainder"]);
+    } else {
+      keysOf(decoded["hashes"]);
+    }
+    return out;
+  }
+
+  /**
+   * PeerNode.sendViaRelay's gate (D29c): whether a frame bound for `to` may cross `carrier`, a member that relays it
+   * (the seed of a dial-only peer, or the link a frame for a stranger goes out on). Every stream the frame names must be
+   * served `FULL` to the carrier; when one is not, the frame is not sent and, for each stream the target is served, the
+   * reader with no reader link is counted unroutable. Always true outside a warranted group.
+   */
+  private carrierAllows(kind: string, body: Uint8Array, carrier: string | null, to: string): boolean {
+    if (this.warrants === null || carrier === to) {
+      return true;
+    }
+    const streams = this.streamsOfFrame(kind, body);
+    if (streams.size === 0 || this.mayRelay(carrier, streams)) {
+      return true;
+    }
+    for (const stream of streams) {
+      if (this.servingTo(stream, to) !== "NONE") {
+        this.unroutable(stream, to);
+      }
+    }
+    return false;
+  }
+
+  /** The member at the other end of a link (null: the dialed channel), or null when this peer cannot name it. */
+  private peerOfLink(link: Link | null): string | null {
+    const channel = link === null ? this.channel : link.channel;
+    const session = link === null ? this.session : link.session;
+    const attested = channel?.attestedPeer() ?? null;
+    if (attested !== null) {
+      return attested;
+    }
+    if (session !== null && session.established() !== null) {
+      return session.remote;
+    }
+    if (link === null) {
+      return this.seedPeer ?? (this.dialPeers.size === 1 ? this.dialPeers.values().next().value as string : null);
+    }
+    return link.peers.size === 1 ? link.peers.values().next().value as string : null;
+  }
+
+  /** Whether a frame to `to` crosses another member on its way: a relayed path, or the dialed channel to a stranger. */
+  private crossesRelay(to: string, heardRelayed: boolean): boolean {
+    if (heardRelayed || this.relayFor(to) !== null) {
+      return true;
+    }
+    if (this.linkFor(to) !== null || this.channel === null) {
+      return false;
+    }
+    return this.peerOfLink(null) !== to;
+  }
+
+  /**
+   * GossipBus.bindPayload: an entry of a stream references a payload held outside it (a block CID or a content root),
+   * so the payload is served as the stream is (D29d). Only in a warranted group.
+   */
+  private bindPayload(ref: unknown, streamId: string): void {
+    if (typeof ref !== "string" || ref.length === 0 || this.warrants === null) {
+      return;
+    }
+    let streams = this.payloadStreams.get(ref);
+    if (streams === undefined) {
+      streams = new Set();
+      this.payloadStreams.set(ref, streams);
+    }
+    streams.add(streamId);
+  }
+
+  private unbindPayload(ref: unknown, streamId: string): void {
+    if (typeof ref !== "string") {
+      return;
+    }
+    const streams = this.payloadStreams.get(ref);
+    if (streams !== undefined) {
+      streams.delete(streamId);
+      if (streams.size === 0) {
+        this.payloadStreams.delete(ref);
+      }
+    }
+  }
+
+  /**
+   * GossipBus.servesPayload (D29d): a payload no stream references here is served as before; one that streams reference
+   * is served when one of them answers the member, so a block or blob a `closed` space references goes only to its
+   * readers (and to the writer whose own entry it is). A refusal is counted as `payload`.
+   */
+  servesPayload(requester: string, ref: string): boolean {
+    const streams = this.payloadStreams.get(ref);
+    if (streams === undefined || streams.size === 0) {
+      return true;
+    }
+    for (const stream of streams) {
+      if (warrants.servingAnswers(this.servingTo(stream, requester))) {
+        return true;
+      }
+    }
+    this.withhold("payload", requester, streams.values().next().value as string);
+    return false;
+  }
+
+  /** ReplicatedSpace.dropBox (D29b): this peer may write the `closed` space and may not read it. */
+  dropBox(space: string): boolean {
+    return this.warrants !== null && this.warrants.dropBox(this.identity.peerId, space, this.now());
+  }
+
+  /** Whether an entry's record was written by an agent of `peer`. */
+  private writtenBy(dto: Dict, peer: string): boolean {
+    const issuer = (dto["record"] as Dict | undefined)?.["issuer"];
+    return typeof issuer === "string" && warrants.peerOf(issuer) === peer;
+  }
+
+  /**
+   * ReplicatedSpace.acknowledgementsFor (D29b, D29i): what a reader offers a drop box's writer in place of its digest,
+   * an `e:<id>=<hash>` line for each entry the writer's peer wrote that this replica holds, sorted, and nothing else.
+   * The hash is that of the state the writer itself wrote, never this replica's current state, so a later take or
+   * completion here changes nothing the writer sees.
+   */
+  acknowledgementsFor(space: string, peer: string): Uint8Array {
+    const lines: string[] = [];
+    for (const [entryId, dto] of this.statesOf(space)) {
+      if (this.writtenBy(dto, peer)) {
+        const written = this.writerStates.get(entryId);
+        if (written !== undefined) {
+          lines.push(`e:${entryId}=${serving.stateHash(written)}`);
+        }
+      }
+    }
+    lines.sort();
+    return utf8(lines.map((line) => `${line}\n`).join(""));
+  }
+
+  /**
+   * ReplicatedSpace.dropBoxDigest (D29b): an `e:` line for each entry this peer wrote that no reader acknowledged at its
+   * current state, and nothing else; empty, hence equal to the empty digest a reader opens with, once every own entry
+   * has arrived.
+   */
+  private dropBoxDigest(space: string): Uint8Array {
+    const self = this.identity.peerId;
+    const lines: string[] = [];
+    for (const [entryId, dto] of this.statesOf(space)) {
+      const hash = this.stateHashOf(dto);
+      if (this.writtenBy(dto, self) && this.dropAcked.get(entryId) !== hash) {
+        lines.push(`e:${entryId}=${hash}`);
+      }
+    }
+    lines.sort();
+    return utf8(lines.map((line) => `${line}\n`).join(""));
+  }
+
+  /**
+   * ReplicatedSpace.dropBoxDelta (D29b): the own entries a drop box answers a reader's acknowledgements with, each own
+   * entry the reader did not name and no reader acknowledged at its current state, and each it named at another hash.
+   * Every own entry the reader named counts as acknowledged at its current state from then on. Nothing but this peer's
+   * own entries ever goes.
+   */
+  private dropBoxOffers(space: string, remoteDigest: Uint8Array): { id: string; dto: Dict }[] {
+    const named = new Map<string, string>();
+    for (const line of serving.parseDigestLines(remoteDigest)) {
+      const eq = line.indexOf("=");
+      if (line.startsWith("e:") && eq > 2) {
+        named.set(line.substring(2, eq), line.substring(eq + 1));
+      }
+    }
+    const self = this.identity.peerId;
+    const offers: { id: string; dto: Dict }[] = [];
+    let moved = false;
+    for (const [entryId, dto] of this.statesOf(space)) {
+      if (!this.writtenBy(dto, self)) {
+        continue;
+      }
+      const hash = this.stateHashOf(dto);
+      const theirs = named.get(entryId);
+      if (theirs === undefined) {
+        if (this.dropAcked.get(entryId) !== hash) {
+          offers.push({ id: entryId, dto });
+        }
+        continue;
+      }
+      if (theirs !== hash) {
+        offers.push({ id: entryId, dto });
+      }
+      if (this.dropAcked.get(entryId) !== hash) {
+        this.dropAcked.set(entryId, hash);
+        moved = true;
+      }
+    }
+    for (const entryId of [...this.dropAcked.keys()]) {
+      if (!this.states.has(entryId)) {
+        this.dropAcked.delete(entryId);
+      }
+    }
+    if (moved) {
+      this.replicaVersion += 1; // the drop box's digest shrinks
+    }
+    if (offers.length > 0) {
+      this.dropBoxAnswers += 1;
+    }
+    return offers;
+  }
+
+  /**
+   * ReplicatedSpace.servingMoved: the warrants moved, so the digests are taken again (a drop box's lines and a member's
+   * serving may have changed), and each member now served (as a reader, or as a drop box this replica collects from)
+   * that was not at the last change gets a targeted round, so a grant that arrives starts the flow within one round.
+   * Run after the change settles (a microtask), never inside the fold that moved the view.
+   */
+  private servingMoved(): void {
+    this.replicaVersion += 1;
+    if (this.servingCheckQueued) {
+      return;
+    }
+    this.servingCheckQueued = true;
+    queueMicrotask(() => {
+      this.servingCheckQueued = false;
+      this.replicaVersion += 1;
+      const members = this.linkedMembers();
+      const newly = new Set<string>();
+      for (const space of this.pulledSpaces) {
+        if (space === warrants.SPACE) {
+          continue;
+        }
+        const stream = `space:${space}`;
+        const now = new Set<string>();
+        for (const member of members) {
+          const s = this.servingTo(stream, member);
+          if (s === "FULL" || s === "COLLECT") {
+            now.add(member);
+          }
+        }
+        const before = this.servedAtEvidence.get(space) ?? new Set<string>();
+        for (const member of now) {
+          if (!before.has(member)) {
+            newly.add(member);
+          }
+        }
+        this.servedAtEvidence.set(space, now);
+      }
+      for (const member of newly) {
+        try {
+          this.digestTo(member);
+        } catch {
+          // a round that cannot go now goes at the next one
+        }
+      }
+    });
+  }
+
+  /**
+   * ReplicatedSpace.readable (D29h): the judgement of one agent's local read of a space. Null when the agent reads every
+   * entry, which is every space but a `closed` one of a warranted group; else the test of each entry. An agent that may
+   * read no entry of the space and holds no entry of its own there is refused at once, naming what it needs, and the
+   * refusal is counted (verb `read`). D44: an agent always reads the entries it issued itself, so one that holds an
+   * entry of its own reads those, as this replica holds them.
+   */
+  readableBy(agent: string, space: string, operation = "read"): ((dto: Dict) => boolean) | null {
+    const bound = this.warrants;
+    if (bound === null) {
+      return null;
+    }
+    const now = this.now();
+    if (bound.readsAll(agent, space, now)) {
+      return null;
+    }
+    if (!this.issuedAny(agent, space, now) && !bound.readsAny(agent, space, now)) {
+      throw new SpaceAdmissionError(`agent ${agent} is not admitted to ${operation} on space '${space}': `
+        + bound.explainRead(agent, space, now), space, agent);
+    }
+    return (dto) => bound.admitsReadEntry(agent, space, this.factsOf(dto), now);
+  }
+
+  /** D44: whether this replica holds a live entry of the space the agent issued itself. */
+  private issuedAny(agent: string, space: string, now: number): boolean {
+    for (const dto of this.states.values()) {
+      const record = dto["record"] as Dict | undefined;
+      if (record !== undefined && record["issuer"] === agent && present(dto) && leaseExpiryOf(dto) > now
+          && this.spaceNameOfId(record["spaceId"]) === space) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** D29h for one event or candidate: whether an agent may read an entry of a space; never throws, counts nothing. */
+  readsEntry(agent: string, space: string, dto: Dict): boolean {
+    const bound = this.warrants;
+    if (bound === null) {
+      return true;
+    }
+    const now = this.now();
+    return bound.readsAll(agent, space, now) || bound.admitsReadEntry(agent, space, this.factsOf(dto), now);
+  }
+
   /** Dials the seed (`tcp` unless `scheme` says otherwise, `tls` for instance) and introduces this peer to the group. */
   async connect(host: string, port: number, scheme?: string): Promise<void> {
     await this.connectAny([scheme === undefined ? { host, port } : { host, port, scheme }]);
@@ -1651,6 +2355,23 @@ export class Peer {
   private selfAd(): Dict {
     const now = this.now();
     const hints: { [key: string]: string } = { ...this.resourceHints, [RECORDLESS_HINT]: "1" };
+    if (this.warrants !== null) {
+      // SPEC §7.5a (AZ-J-08), as Java's GroupWarrants.prepare: the capability hint only in a warranted group, where this
+      // peer judges by the warrants; a legacy group's self-advertisement stays byte-identical (AZ-G-01).
+      hints[warrants.AUTHZ_HINT] = warrants.AUTHZ_HINT_VALUE;
+      this.buildingSelfAd = true;
+      try {
+        this.warrants.proveOwn(this.resourceHints); // a credential set since the last advertisement proves its delegation
+      } finally {
+        this.buildingSelfAd = false;
+      }
+      const roles = this.warrants.publishedHint;
+      if (roles !== null) {
+        hints[warrants.ROLES_HINT] = roles; // the grants only this peer holds (AZ-J-01, AZ-Q-PERF-02)
+      } else {
+        delete hints[warrants.ROLES_HINT];
+      }
+    }
     if (this.channelAuth === "session") {
       hints[SESSION_HINT] = "1";
     }
@@ -1694,6 +2415,13 @@ export class Peer {
       throw new Error(`${agent.agentId} is revoked in this group`);
     }
     let payload: Uint8Array | null = dumps(value);
+    if (this.warrants !== null) {
+      // AZ-E-01, AZ-G-07: a write the role book refuses is refused here, before anything is sent
+      const actor = agent !== null ? agent.agentId : this.identity.agent(agentName);
+      const written = payload;
+      this.requireEntryAdmitted(actor, "write", "WRITE", space, { kind: typeName, owner: actor, tags,
+        value: () => warrants.decodeWarrantsValue(typeName, written) });
+    }
     let payloadRef: string | null = null;
     if (this.content !== null && this.content.escalateAbove > 0 && payload.length > this.content.escalateAbove) {
       // SPEC §7.1 group E: above the bound the payload becomes an artifact of the content swarm
@@ -2159,6 +2887,15 @@ export class Peer {
       this.send(kind, body, to);
       return;
     }
+    if (this.warrants !== null) {
+      // D29c (SPEC §7.5a): a frame of a closed space's stream never crosses a member without read on it, every relay of
+      // the path included; with none that reads, it is not sent, and the reader with no reader link is counted
+      for (const hop of [relay, ...(via ?? []).filter((v) => v !== relay && v !== to)]) {
+        if (!this.carrierAllows(kind, body, hop, to)) {
+          return;
+        }
+      }
+    }
     const inner = wire.encodeFrame(wire.envelope(this.group, kind, this.identity.peerId,
       wire.hlcNow(this.identity.peerId, this.now()), body, to), this.identity);
     const path = [relay, ...(via ?? []).filter((v) => v !== relay && v !== to)].slice(0, Math.max(1, this.maxPathHops));
@@ -2355,6 +3092,8 @@ export class Peer {
           this.sessionPeers.delete(String(ad["issuer"]));
         }
         this.noteReplicationHints(issuer, hints);
+        // GroupWarrants.onHints: the member's grants and the delegations its credentials prove, before its deltas
+        this.warrants?.onHints(issuer, hints);
       }
     } catch {
       // not a peer advertisement
@@ -2445,6 +3184,14 @@ export class Peer {
    * without decoding it (HLC round five, 2026-11-08).
    */
   joinSpace(space: string): void {
+    if (this.warrants !== null && !this.joinedSpaces.has(space)) {
+      // AZ-E-04 (SPEC §7.5a): with a counted book, a peer that may neither read nor write a closed space attaches no
+      // replica of it; before the book the attach proceeds and holders serve it nothing until they say it reads
+      const refused = this.warrants.refusesAttach(this.identity.peerId, space, this.now());
+      if (refused !== null) {
+        throw new SpaceAdmissionError(refused, space, this.identity.agent(warrants.PEER_ASKS));
+      }
+    }
     this.joinedSpaces.add(space);
   }
 
@@ -2477,9 +3224,18 @@ export class Peer {
     }
     const released = new Set<string>();
     for (const entryId of collected) {
-      const ref = (this.states.get(entryId)!["record"] as Dict | undefined)?.["payloadRef"];
+      const record = this.states.get(entryId)!["record"] as Dict | undefined;
+      const ref = record?.["payloadRef"];
       if (typeof ref === "string" && (this.blocks.has(ref) || this.isBulk(ref))) {
         released.add(ref);
+      }
+      if (this.warrants !== null) {
+        const space = this.spaceNameOfId(record?.["spaceId"]);
+        if (space !== null) {
+          this.unbindPayload(ref, `space:${space}`); // D29d
+        }
+        this.writerStates.delete(entryId); // D29i
+        this.dropAcked.delete(entryId);
       }
       this.states.delete(entryId);
       this.claims.delete(entryId);
@@ -2664,13 +3420,46 @@ export class Peer {
     // Toward a seed on wire.ae=2 the whole-space answer comes under this peer's budget, newest first, and the
     // remainder continues as an audit, so a late joiner's pull never needs one frame of the whole space (RE-I-04).
     const seed = this.seedPeer;
-    if (seed !== null && this.audits(seed)) {
+    const budgeted = seed !== null && this.audits(seed);
+    if (budgeted) {
       this.expectPull(seed);
       this.awaitBudgetedPull(seed);
+    }
+    if (this.warrants !== null) {
+      this.pullGated(space, budgeted);
+      return;
+    }
+    if (budgeted) {
       this.send("DIGEST", wire.digestRecord({ digests, budget: this.trieAudit.budget }), null, "dial");
       return;
     }
     this.send("DIGEST", wire.digestBody(digests), null, "dial");
+  }
+
+  /**
+   * {@link pullSpace} in a warranted group (D29): each destination gets the space as it is served to it, the whole-space
+   * pull toward a reader, the acknowledgements of its own entries toward a drop box this peer collects from, and nothing
+   * of the space otherwise (a drop box offers its stream in nothing it opens).
+   */
+  private pullGated(space: string, budgeted: boolean): void {
+    const stream = `space:${space}`;
+    const bodyFor = (peer: string | null): Uint8Array => {
+      const served = this.servingTo(stream, peer);
+      const digests: Dict = { ...revocationDigests() };
+      if (served === "FULL") {
+        digests[stream] = utf8(this.acknowledgedLines(space));
+      } else if (served === "COLLECT" && peer !== null) {
+        digests[stream] = this.acknowledgementsFor(space, peer);
+      }
+      return budgeted ? wire.digestRecord({ digests, budget: this.trieAudit.budget }) : wire.digestBody(digests);
+    };
+    if (this.channel !== null) {
+      this.sendOn(null, "DIGEST", bodyFor(this.peerOfLink(null)), this.session?.confirmed ? this.session.remote : null);
+      return;
+    }
+    for (const link of this.inbound.values()) {
+      this.sendOn(link, "DIGEST", bodyFor(this.peerOfLink(link)), link.session?.confirmed ? link.session.remote : null);
+    }
   }
 
   /**
@@ -2722,8 +3511,16 @@ export class Peer {
   /** Returns decoded values of known live entries of one schema type. */
   find(typeName: string): Dict[] {
     const results: Dict[] = [];
+    // D29h: the peer reads as itself (its peer subject), so a closed space's entries it may not read are left out
+    const reader = this.warrants === null ? null : this.identity.agent(warrants.PEER_ASKS);
     for (const dto of this.states.values()) {
       const record = dto["record"] as Dict | undefined;
+      if (reader !== null && record !== undefined) {
+        const space = this.spaceNameOfId(record["spaceId"]);
+        if (space === null || !this.readsEntry(reader, space, dto)) {
+          continue;
+        }
+      }
       if (record && record["type"] === typeName && present(dto)) {
         const read = applicationValue(this.payloadOf(dto));
         if (read !== null) {
@@ -2768,6 +3565,11 @@ export class Peer {
     if (this.revocations.refuses(holder, agent?.publicRaw ?? null, null)) {
       return null; // a revoked agent takes nothing, even locally
     }
+    if (this.warrants !== null && !this.warrants.admits(holder, "TAKE", space)) {
+      // srad/authorization.md §10.8 item 8: a take fails at once only when the agent has no take right in the space
+      throw new SpaceAdmissionError(`agent ${holder} is not admitted to take on space '${space}' (`
+        + `${this.warrants.explainEntry(holder, "TAKE", space, null)})`, space, holder);
+    }
     const deadline = this.monotonic() + timeoutMillis;
     while (this.monotonic() < deadline) {
       // Fold-driven (JS-V-02): one pull per settle window at most, then wait for a fold rather
@@ -2789,6 +3591,12 @@ export class Peer {
         const current = this.claims.get(entryId)?.["claim"] as Dict | undefined;
         if (current && Number(current["expiresAtMillis"]) > now) {
           continue;
+        }
+        if (this.warrants !== null && !this.warrants.admitsEntry(holder, "TAKE", space, this.factsOf(dto))) {
+          continue; // AZ-E-01: an entry this agent may not take is no candidate
+        }
+        if (this.warrants !== null && !this.readsEntry(holder, space, dto)) {
+          continue; // D29h: nor is one it may not read
         }
         // A template narrows the candidates; a bid function prices the claim (AUCTION).
         const read = applicationValue(this.payloadOf(dto));
@@ -2816,8 +3624,11 @@ export class Peer {
         this.pullSpacePaced(space, settleMillis);
         await this.foldOrTimeout(takeFollowUpMillis(settleMillis));
         const winner = this.claims.get(entryId)?.["claim"] as Dict | undefined;
+        // The winner must be this take's own claim, told apart by its stamp: claims of one holder and epoch let two
+        // takes on one peer both win in the Python client (2026-12-06); every client's rule now checks the stamp.
         if (winner && winner["holder"] === holder
             && Number(winner["epoch"]) === epoch
+            && winner["stamp"] === claim["stamp"]
             && Number(winner["expiresAtMillis"]) > this.now()
             // core cancel events, 2026-11-09: an entry completed or withdrawn during the settle window is nobody's
             && present(this.states.get(entryId) ?? {})
@@ -2849,6 +3660,11 @@ export class Peer {
    */
   completeEntry(space: string, entryId: string, agent: AgentIdentity | null = null): void {
     this.requireHeld(space, entryId, agent);
+    if (this.warrants !== null) {
+      // SPEC §7.5: a completion needs the take scope on this entry, like the claim it finishes
+      const holder = agent?.agentId ?? String((this.claims.get(entryId)!["claim"] as Dict)["holder"]);
+      this.requireEntryAdmitted(holder, "complete", "TAKE", space, this.factsOf(this.states.get(entryId)));
+    }
     const heldEpoch = wire.claimNumber((this.claims.get(entryId)!["claim"] as Dict)["epoch"]);
     if (this.outbidCompletions.get(entryId) === heldEpoch) {
       this.outbidCompletions.delete(entryId);
@@ -2937,7 +3753,14 @@ export class Peer {
       }
       this.foldClaim(id, claim);
     }
-    for (const held of (snapshot["states"] ?? []) as Dict[]) {
+    let states = (snapshot["states"] ?? []) as Dict[];
+    if (this.warrants !== null) {
+      // the book and grants first, so the entries they admit are judged under them, not closed before them (D27)
+      const warrantsId = wireSpaceId(this.group, warrants.SPACE);
+      const inWarrants = (held: Dict): boolean => ((held?.["record"] ?? {}) as Dict)["spaceId"] === warrantsId;
+      states = [...states.filter(inWarrants), ...states.filter((held) => !inWarrants(held))];
+    }
+    for (const held of states) {
       const dto = records.conformed(held, records.ENTRY_STATE);
       if (dto === null) {
         this.deltasUndecodable += 1;
@@ -3188,21 +4011,58 @@ export class Peer {
     if (to !== null) {
       const link = this.linkFor(to);
       if (link !== null || this.channel !== null) {
+        // D29c: on the dialed channel a frame for anyone but the seed crosses the seed, which must read its streams
+        if (link === null && this.warrants !== null && !this.carrierAllows(kind, body, this.peerOfLink(null), to)) {
+          return;
+        }
         this.sendOn(link, kind, body, to);
       } else {
+        // an unknown recipient with no dialed channel: every link, each a carrier that must read the frame's streams
+        const streams = this.warrants === null ? null : this.streamsOfFrame(kind, body);
+        let refused = false;
+        let sent = false;
         for (const other of this.inbound.values()) {
-          this.sendOn(other, kind, body, to); // an unknown recipient with no dialed channel: every link
+          const carrier = streams === null ? null : this.peerOfLink(other);
+          if (streams !== null && carrier !== to && !this.mayRelay(carrier, streams)) {
+            refused = true;
+            continue;
+          }
+          sent = true;
+          this.sendOn(other, kind, body, to);
+        }
+        if (refused && !sent) {
+          this.carrierAllows(kind, body, null, to); // no link could carry it: counted unroutable
         }
       }
       return;
     }
+    // D29: a rumor of a gated stream goes only to the members it is pushed to (FULL or DELIVER)
+    const pushed = kind === "RUMOR" && this.warrants !== null ? this.rumorStream(body) : null;
     if (this.channel !== null) {
-      this.sendOn(null, kind, body, this.session?.confirmed ? this.session.remote : null);
+      if (pushed === null || this.pushesTo(pushed, this.peerOfLink(null))) {
+        this.sendOn(null, kind, body, this.session?.confirmed ? this.session.remote : null);
+      } else {
+        this.pushesSkipped += 1;
+      }
     }
     if (scope === "all" || this.channel === null) {
       for (const link of this.inbound.values()) {
+        if (pushed !== null && !this.pushesTo(pushed, this.peerOfLink(link))) {
+          this.pushesSkipped += 1;
+          continue;
+        }
         this.sendOn(link, kind, body, link.session?.confirmed ? link.session.remote : null);
       }
+    }
+  }
+
+  /** The stream of a rumor body this peer made, or null when it does not read. */
+  private rumorStream(body: Uint8Array): string | null {
+    try {
+      const stream = (loads(body) as Dict)["streamId"];
+      return typeof stream === "string" ? stream : null;
+    } catch {
+      return null;
     }
   }
 
@@ -3416,7 +4276,8 @@ export class Peer {
         ? (body: Uint8Array): void => this.answerProbe(body, sender, link, heardRelayed, carrier)
         : (body: Uint8Array): void => this.send("ACK", body);
       if (this.auditOn && typeof sender === "string" && (decoded["hashes"] !== undefined || decoded["root"] !== undefined)) {
-        this.onProbeHashes(sender, decoded, answer); // SPEC §5.2: hashes are answered with hashes, of the kind the pinger reads
+        // SPEC §5.2: hashes are answered with hashes, of the kind the pinger reads; D29c: none across a relay
+        this.onProbeHashes(sender, decoded, answer, this.warrants !== null && this.crossesRelay(sender, heardRelayed));
       } else {
         answer(wire.ackBody(decoded["nonce"] as number | bigint));
       }
@@ -3452,7 +4313,9 @@ export class Peer {
       }
     } else if (kind === "BLOCK_WANT") {
       const data = this.blocks.get(String(decoded["cid"]));
-      if (data !== undefined) {
+      // D29d (SPEC §7.5a): a block a closed space's entry references goes only to its readers
+      if (data !== undefined && (this.warrants === null
+          || (typeof sender === "string" && this.servesPayload(sender, String(decoded["cid"]))))) {
         this.sendAddressed("BLOCK", wire.blockBody(String(decoded["cid"]), data), String(sender));
       }
     } else if (kind === "BLOCK") {
@@ -3577,12 +4440,24 @@ export class Peer {
     if (!first || hops <= 1 || (this.inbound.size === 0) || (this.inbound.size === 1 && from !== null && this.channel === null)) {
       return;
     }
-    const body = wire.rumorBody(String(rumor["streamId"]), String(rumor["itemId"] ?? ""), hops - 1, payload);
+    const stream = String(rumor["streamId"]);
+    const body = wire.rumorBody(stream, String(rumor["itemId"] ?? ""), hops - 1, payload);
+    // D29, D29c: a rumor of a gated stream goes on only to members it is pushed to; one this peer holds no replica of
+    // (it only relays) goes to the space's readers alone
+    const gated = this.warrants !== null;
     if (from !== null && this.channel !== null) {
-      this.sendOn(null, "RUMOR", body, this.session?.confirmed ? this.session.remote : null);
+      if (!gated || this.pushesTo(stream, this.peerOfLink(null))) {
+        this.sendOn(null, "RUMOR", body, this.session?.confirmed ? this.session.remote : null);
+      } else {
+        this.pushesSkipped += 1;
+      }
     }
     for (const link of this.inbound.values()) {
       if (link !== from) {
+        if (gated && !this.pushesTo(stream, this.peerOfLink(link))) {
+          this.pushesSkipped += 1;
+          continue;
+        }
         this.sendOn(link, "RUMOR", body, link.session?.confirmed ? link.session.remote : null);
       }
     }
@@ -3629,6 +4504,12 @@ export class Peer {
     if (held !== undefined && held.version === this.replicaVersion) {
       return held;
     }
+    if (this.dropBox(space)) {
+      // D29b: a drop box's digest lists only its own entries no reader acknowledged at their current state
+      const text = { version: this.replicaVersion, bytes: this.dropBoxDigest(space), hash: null as Uint8Array | null };
+      this.spaceTexts.set(space, text);
+      return text;
+    }
     const summary = new Map<string, string>();
     const states = this.statesOf(space);
     for (const [entryId, dto] of states) {
@@ -3650,6 +4531,12 @@ export class Peer {
 
   /** `ReplicatedSpace.deltaFor`: the states and claims the remote digest does not name, as a SyncDelta. */
   spaceDeltaFor(space: string, remoteDigest: Uint8Array, only: Map<string, Dict> | null = null): Uint8Array {
+    if (only === null && this.dropBox(space)) {
+      // D29b: a drop box answers a reader's acknowledgements with its own entries alone
+      const offers = this.dropBoxOffers(space, remoteDigest);
+      return offers.length === 0 ? new Uint8Array()
+        : dumps({ states: offers.map((o) => this.signedStateOf(o.id, o.dto)), claims: canonicalMap({}) });
+    }
     const remote = serving.parseDigestLines(remoteDigest);
     const states: Dict[] = [];
     const claims: Dict = {};
@@ -3752,11 +4639,57 @@ export class Peer {
   }
 
   /**
+   * GossipBus.fullDigests toward one member (D29): {@link fullDigests} with each space as it is served to the member,
+   * its digest when `FULL`, the acknowledgements of the member's own entries when this peer collects from it (a drop
+   * box), and left out otherwise. The same object as {@link fullDigests} outside a warranted group.
+   */
+  private fullDigestsFor(to: string): Dict {
+    if (this.warrants === null) {
+      return this.fullDigests();
+    }
+    const digests: Dict = { ads: this.adsDigest(), view: this.viewDigest() };
+    for (const space of this.pulledSpaces) {
+      const text = this.spaceTextToward(space, to);
+      if (text !== null) {
+        digests[`space:${space}`] = text;
+      }
+    }
+    for (const stream of revocation.STREAMS) {
+      digests[stream] = new Uint8Array();
+    }
+    return digests;
+  }
+
+  /** A space's text digest toward one member (D29): its digest, the member's acknowledgements, or null (left out). */
+  private spaceTextToward(space: string, to: string): Uint8Array | null {
+    const served = this.servingTo(`space:${space}`, to);
+    if (served === "FULL") {
+      return this.spaceDigest(space);
+    }
+    return served === "COLLECT" ? this.acknowledgementsFor(space, to) : null;
+  }
+
+  /** GossipBus.countWithheld: each stream a member asked for that the answer left out because it is not served (D29). */
+  private countWithheld(kind: string, from: string, asked: Iterable<string>, sent: Dict): void {
+    if (this.warrants === null) {
+      return;
+    }
+    for (const stream of asked) {
+      if (sent[stream] === undefined && this.servesStream(stream)) {
+        this.withhold(kind, from, stream);
+      }
+    }
+  }
+
+  /**
    * One anti-entropy round (GossipBus.antiEntropy): this peer's full digests to one member it
    * has a connection to, chosen at random, which answers with what this peer lacks. A host's
    * tick calls it; a dial-only peer pulls on demand instead.
    */
   antiEntropyRound(): string | null {
+    // The warrants' view moves at a grant's or a delegation's bound even when nothing arrives: recompiled here, its
+    // listeners forget the refusals it acknowledged, so the round offers them again (AZ-J-07).
+    this.warrants?.index.refresh(this.now());
     const partners = this.linkedMembers();
     if (partners.length === 0) {
       return null;
@@ -3769,6 +4702,15 @@ export class Peer {
       this.trieAudit.retry(this.linkedMembers());
     }
     return partner;
+  }
+
+  /**
+   * One anti-entropy round with a named member (GossipBus.antiEntropyWith): this peer's digests, in the form the
+   * member's card names and as each stream is served to it, which it answers with what this peer lacks.
+   */
+  antiEntropyWith(member: string): void {
+    this.warrants?.index.refresh(this.now());
+    this.digestTo(member);
   }
 
   /**
@@ -3829,7 +4771,8 @@ export class Peer {
     if (Array.isArray(asked) && asked.length > 0 && this.expectedPulls.has(from)) {
       // A round this peer opened: answered as ever (the core's onDigestDisplacedOnly).
       this.pacing.wantsReceived += 1;
-      const digests = this.textDigests(asked);
+      const digests = this.textDigestsFor(from, asked);
+      this.countWithheld("want", from, asked, digests);
       if (Object.keys(digests).length > 0) {
         this.sendAddressed("DIGEST", this.textPull(from, digests), from);
         answered = true;
@@ -3845,6 +4788,10 @@ export class Peer {
         if (!(hash instanceof Uint8Array) || !stream.startsWith("space:") || !this.servesStream(stream)) {
           continue;
         }
+        if (!this.fullTo(stream, from)) {
+          this.withhold("displaced", from, stream); // D29: a displaced claim's stream is served as any
+          continue;
+        }
         if (this.displacedAnswerable(stream.substring("space:".length)).size > 0
             && !equals(this.streamHashOf(stream, false), hash)) {
           want.push(stream);
@@ -3856,6 +4803,10 @@ export class Peer {
     if (digests !== null && typeof digests === "object" && !Array.isArray(digests)) {
       for (const [stream, remote] of Object.entries(digests as Dict)) {
         if (!(remote instanceof Uint8Array) || !stream.startsWith("space:") || !this.servesStream(stream)) {
+          continue;
+        }
+        if (!this.fullTo(stream, from)) {
+          this.withhold("displaced", from, stream); // D29: left out, named nowhere in the answer
           continue;
         }
         const space = stream.substring("space:".length);
@@ -3943,6 +4894,11 @@ export class Peer {
     const deltas: Dict = {};
     for (const [stream, remote] of Object.entries(digests as Dict)) {
       if (!(remote instanceof Uint8Array) || !this.servesStream(stream)) {
+        continue;
+      }
+      if (this.warrants !== null && !warrants.servingAnswers(this.servingTo(stream, from))) {
+        // D29: a stream this peer does not serve to the asker is left out of the answer, named nowhere in it, counted
+        this.withhold("pull", from, stream);
         continue;
       }
       const delta = stream === "ads" ? this.adsDeltaFor(remote)
@@ -4223,6 +5179,11 @@ export class Peer {
       this.countOnce(this.deferredStamps, stateOfferKey(dto, record), () => this.stampsFarFutureDeferred++);
       return;
     }
+    // SPEC §7.5a, as Java's mergeState: in a warranted group the actor of the transition is judged per entry after the
+    // signatures, the revocations and the stamps, and before the collection door.
+    if (this.warrants !== null && !this.admitsWarranted(dto, record)) {
+      return;
+    }
     // SPEC §7.3, as Java's ReplicatedSpace (HLC round five, 2026-11-08): this replica refuses at the
     // door a state past the collection horizon that a lagging replica re-offers, so a collected
     // tombstone never returns.
@@ -4239,6 +5200,20 @@ export class Peer {
     // replayed early state (validly signed by its author) can therefore never
     // shrink the sets, roll back the lease, or undo a completion.
     const previous = this.states.get(entryId);
+    if (this.warrants !== null) {
+      if (!dto["completed"]) {
+        // D29i: a state that is not completed is signed by the record's issuer (§11a.4), so the join of these is the
+        // state the writer itself wrote, whatever a reader later did to the entry
+        const written = this.writerStates.get(entryId);
+        this.writerStates.set(entryId, written === undefined ? dto : joinStates(written, dto));
+      }
+      if (previous === undefined) {
+        const space = this.spaceNameOfId(record["spaceId"]);
+        if (space !== null) {
+          this.bindPayload(record["payloadRef"], `space:${space}`); // D29d
+        }
+      }
+    }
     this.storeJoined(entryId, previous, dto);
     this.collectBy(this.horizonOf(this.states.get(entryId)!));
     this.onState?.(this.states.get(entryId)!, previous);
@@ -4568,6 +5543,22 @@ export class Peer {
       this.acknowledgeLine(line, String(claim["spaceId"]));
       this.forgetRefusedAfter(line, expires + horizon.LAPSED_GRACE_MILLIS); // a claim's holders drop it past its lapse
       return;
+    }
+    // SPEC §7.5a, as Java's mergeClaim: a claim needs the take scope on its entry (the held record's facts, or an
+    // unknown writer's before the record arrives); a refusal is late evidence, acknowledged until the warrants move.
+    if (this.warrants !== null) {
+      const space = this.spaceNameOfId(claim["spaceId"]);
+      const holder = String(claim["holder"]);
+      if (space === null || !this.warrants.admitsEntry(holder, "TAKE", space, this.factsOf(this.states.get(entryId)))) {
+        if (space !== null) {
+          const line = `c:${entryId}=${serving.claimHash(claim)}`;
+          this.acknowledgeAdmission(line, () => {
+            this.acknowledgeLine(line, String(claim["spaceId"]));
+            this.forgetRefusedAfter(line, expires + horizon.LAPSED_GRACE_MILLIS);
+          });
+        }
+        return;
+      }
     }
     // HLC logical counter, 2026-11-08 (Rust team report): every implementation refuses a claim
     // whose stamp fails the strict parse, so the lattice decides alike everywhere and
@@ -4939,10 +5930,16 @@ export class Peer {
     for (const entryId of entryIds) {
       const space = this.spaceNameOf(entryId);
       if (space !== null) {
-        digests[`space:${space}`] = this.spaceDigest(space);
+        const text = this.warrants === null ? this.spaceDigest(space) : this.spaceTextToward(space, holder);
+        if (text !== null) {
+          digests[`space:${space}`] = text; // D29: a stream the holder is not served is left out
+        }
       } else {
-        Object.assign(digests, this.fullDigests());
+        Object.assign(digests, this.fullDigestsFor(holder));
       }
+    }
+    if (this.warrants !== null && Object.keys(digests).length === 0) {
+      return;
     }
     this.sendAddressed("DIGEST", wire.digestBody(digests), holder);
   }
@@ -5004,6 +6001,10 @@ export class Peer {
     now: () => this.now(),
     random: () => Math.random(),
     log: (message) => this.onReplicationLog?.(message),
+    // D29: the audit answers, descends and fetches a stream only with members it is served to
+    serves: (stream, member) => this.fullTo(stream, member),
+    collects: (stream, member) => this.warrants !== null && this.servingTo(stream, member) === "COLLECT",
+    withheld: (member, stream) => this.withhold("audit", member, stream),
   });
   private readonly audited: AuditedSets = new AuditedSets({
     holding: (id, now) => this.holdingOf(id, now),
@@ -5266,6 +6267,31 @@ export class Peer {
     return digests;
   }
 
+  /**
+   * GossipBus.fullDigests over named streams toward one member (D29): each space as it is served to the member (its
+   * digest, the member's acknowledgements, or left out); {@link textDigests} outside a warranted group.
+   */
+  private textDigestsFor(to: string, streams: Iterable<string>): Dict {
+    if (this.warrants === null) {
+      return this.textDigests(streams);
+    }
+    const digests: Dict = {};
+    for (const stream of streams) {
+      if (!this.servesStream(stream)) {
+        continue;
+      }
+      if (stream.startsWith("space:")) {
+        const text = this.spaceTextToward(stream.substring("space:".length), to);
+        if (text !== null) {
+          digests[stream] = text;
+        }
+      } else {
+        digests[stream] = this.textDigestOf(stream);
+      }
+    }
+    return digests;
+  }
+
   /** A stream's hash toward a partner of one kind: its trie's stream hash toward `wire.ae=2`, else its text's. */
   private streamHashOf(stream: string, trie: boolean): Uint8Array {
     if (trie) {
@@ -5323,13 +6349,20 @@ export class Peer {
     }
     this.lastForm.set(partner, form);
     if (form === "text") {
-      this.send("DIGEST", wire.digestBody(this.fullDigests()), partner);
+      this.send("DIGEST", wire.digestBody(this.fullDigestsFor(partner)), partner);
       return;
     }
     this.expectPull(partner);
     const hashes: Dict = {};
     for (const stream of this.heldStreams()) {
-      hashes[stream] = this.streamHashOf(stream, form === "ae");
+      // D29: a stream not served to the partner is left out, and one this peer collects from it (a drop box) carries the
+      // hash of an empty text digest, which the partner's pending own entries differ from
+      const served = this.warrants === null ? "FULL" : this.servingTo(stream, partner);
+      if (served === "FULL") {
+        hashes[stream] = this.streamHashOf(stream, form === "ae");
+      } else if (served === "COLLECT") {
+        hashes[stream] = EMPTY_DIGEST_HASH;
+      }
     }
     if (form === "ae") {
       this.trieAudit.opening(partner);
@@ -5397,7 +6430,8 @@ export class Peer {
     if (want !== undefined && want.length > 0 && this.expectedPulls.has(from)) {
       // Only the partner this peer opened a round with is answered, so a stranger cannot make it send its digests.
       this.pacing.wantsReceived += 1;
-      const digests = this.textDigests(want);
+      const digests = this.textDigestsFor(from, want);
+      this.countWithheld("want", from, want, digests);
       if (Object.keys(digests).length > 0) {
         this.send("DIGEST", this.textPull(from, digests), from);
       }
@@ -5409,7 +6443,7 @@ export class Peer {
         textRound);
       if (fallback.length > 0) {
         // A stream this peer keeps no trie for came back as a root: pulled by the text form, as a want would.
-        const digests = this.textDigests(fallback);
+        const digests = this.textDigestsFor(from, fallback);
         if (Object.keys(digests).length > 0) {
           this.expectPull(from);
           this.send("DIGEST", this.textPull(from, digests), from);
@@ -5441,6 +6475,19 @@ export class Peer {
     for (const stream of Object.keys(theirs).sort()) {
       const hash = theirs[stream];
       if (!(hash instanceof Uint8Array) || !this.servesStream(stream)) {
+        continue;
+      }
+      const served = this.warrants === null ? "FULL" : this.servingTo(stream, from);
+      if (served === "DELIVER") {
+        // D29b: a drop box's writer answers its reader's opening by the text form alone, with its pending entries,
+        // whatever audits; the reader opened with an empty digest's hash
+        if (!equals(this.streamHashOf(stream, false), hash)) {
+          want.push(stream);
+        }
+        continue;
+      }
+      if (served !== "FULL") {
+        this.withhold("digest", from, stream); // D29: a member without read opened a round on the stream
         continue;
       }
       const audited = trie && stream.startsWith("space:");
@@ -5477,6 +6524,7 @@ export class Peer {
     const deltas: Dict = {};
     const remainder: { [stream: string]: number } | null = asked === null ? null : {};
     let used = 32;
+    let withheldHere = 0;
     const named = new Set([...Object.keys(texts), ...Object.keys(ids)]);
     const order = [...revocation.STREAMS, "view", "ads"].filter((stream) => named.has(stream));
     order.push(...[...named].filter((stream) => !order.includes(stream)).sort());
@@ -5484,6 +6532,13 @@ export class Peer {
       const text = texts[stream];
       const wanted = ids[stream];
       const space = stream.startsWith("space:") ? stream.substring("space:".length) : null;
+      if (this.warrants !== null && this.servesStream(stream)
+          && !warrants.servingAnswers(this.servingTo(stream, from))) {
+        // D29: a stream this peer does not serve to the asker is left out of the answer, named nowhere in it, counted
+        this.withhold(text !== undefined ? "pull" : "fetch", from, stream);
+        withheldHere += 1;
+        continue;
+      }
       const fetch = wanted !== undefined && wanted.length > 0 && space !== null && this.servesStream(stream);
       if (!this.servesStream(stream) || (text === undefined && !fetch)) {
         if (remainder !== null && wanted !== undefined) {
@@ -5518,6 +6573,9 @@ export class Peer {
     if (Object.keys(deltas).length === 0 && !(Object.keys(ids).length > 0 && asked !== null)) {
       return;
     }
+    if (Object.keys(deltas).length === 0 && remainder !== null && Object.keys(remainder).length === 0 && withheldHere > 0) {
+      return; // D29: a fetch of nothing but withheld streams draws no answer at all
+    }
     this.pullsAnswered += 1;
     this.pacing.pullRespSent += 1;
     if (asked !== null) {
@@ -5538,6 +6596,14 @@ export class Peer {
     const remote = text === null ? null : serving.parseDigestLines(text);
     type Offer = { id: string; state: Dict | null; claim: Dict | null; rank: number; stamp: CborValue | null };
     const offers: Offer[] = [];
+    if (text !== null && this.dropBox(space)) {
+      // D29b: a drop box answers a reader's acknowledgements with its own entries alone, under the same budget
+      for (const { id, dto } of this.dropBoxOffers(space, text)) {
+        offers.push({ id, state: this.signedStateOf(id, dto), claim: null, rank: present(dto) ? 0 : 1,
+          stamp: dto["leaseStamp"] });
+      }
+      return this.cutOffers(offers, budget, first);
+    }
     const consider = (id: string): void => {
       const dto = this.states.get(id);
       const state = dto !== undefined && (dto["record"] as Dict | undefined)?.["spaceId"] === spaceId ? dto : undefined;
@@ -5571,6 +6637,12 @@ export class Peer {
         consider(id);
       }
     }
+    return this.cutOffers(offers, budget, first);
+  }
+
+  /** The annex's order and the budget's cut of a space's offers (ReplicatedSpace.bounded): the first item always goes. */
+  private cutOffers(offers: { id: string; state: Dict | null; claim: Dict | null; rank: number; stamp: CborValue | null }[],
+                    budget: number, first: boolean): { delta: Uint8Array; left: number } {
     offers.sort((a, b) => a.rank - b.rank || wire.compareHlc(b.stamp, a.stamp)
       || compareBytes(utf8(a.id), utf8(b.id)));
     const states: Dict[] = [];
@@ -5649,7 +6721,11 @@ export class Peer {
       if (!this.servesStream(stream) || Number(left) <= 0) {
         continue;
       }
-      if (this.audits(from) && stream.startsWith("space:")) {
+      const served = this.warrants === null ? "FULL" : this.servingTo(stream, from);
+      if (served !== "FULL" && served !== "COLLECT") {
+        continue; // D29: never continued toward a member the stream is not pulled from
+      }
+      if (served === "FULL" && this.audits(from) && stream.startsWith("space:")) {
         reopen = true;
       } else {
         text.push(stream);
@@ -5666,7 +6742,7 @@ export class Peer {
     this.pacing.pullContinued += 1;
     if (text.length > 0) {
       this.expectPull(from);
-      this.send("DIGEST", this.textPull(from, this.textDigests(text)), from);
+      this.send("DIGEST", this.textPull(from, this.textDigestsFor(from, text)), from);
     }
     if (reopen) {
       this.digestTo(from); // an audit opening, which resets the count, so it is kept
@@ -5677,10 +6753,10 @@ export class Peer {
   // ---- probes (SPEC §5.2)
 
   /** The hashes a probe's answer carries toward a member of one kind: one per stream, or their root past the bound. */
-  private probeDigests(trie: boolean): { root: Uint8Array | null; hashes: Dict | null } {
-    const streams = this.heldStreams();
+  private probeDigests(trie: boolean, to: string | null = null): { root: Uint8Array | null; hashes: Dict | null } {
+    const streams = this.servedStreams(to);
     if (streams.length > PROBE_HASH_STREAMS) {
-      return { root: this.rootDigest(trie), hashes: null };
+      return { root: this.rootDigest(trie, to), hashes: null };
     }
     const hashes: Dict = {};
     for (const stream of streams) {
@@ -5689,10 +6765,19 @@ export class Peer {
     return { root: null, hashes };
   }
 
+  /**
+   * GossipBus.servedStates: the held streams served `FULL` to a member (D29), so a closed space's hash goes only to its
+   * readers and the two sides of a pair compare the same set; every held stream toward null or outside the warrants.
+   */
+  private servedStreams(to: string | null): string[] {
+    const held = this.heldStreams();
+    return to === null || this.warrants === null ? held : held.filter((stream) => this.fullTo(stream, to));
+  }
+
   /** SHA-256 over each stream id in Java's String order, a zero byte, its hash, and a zero byte (annex I.6). */
-  private rootDigest(trie: boolean): Uint8Array {
+  private rootDigest(trie: boolean, to: string | null = null): Uint8Array {
     const parts: Uint8Array[] = [];
-    for (const stream of this.heldStreams().sort()) {
+    for (const stream of this.servedStreams(to).sort()) {
       parts.push(utf8(stream), new Uint8Array(1), this.streamHashOf(stream, trie), new Uint8Array(1));
     }
     let size = 0;
@@ -5714,23 +6799,42 @@ export class Peer {
    * so a persistent difference costs one round per period and no more. An absent value is no information.
    */
   private onProbeHashes(from: string, ping: Dict,
-                        answer: (body: Uint8Array) => void = (body) => this.send("ACK", body, from)): void {
+                        answer: (body: Uint8Array) => void = (body) => this.send("ACK", body, from),
+                        bare = false): void {
     const trie = this.audits(from);
     const hashes = ping["hashes"] as Dict | undefined;
+    // D29: a stream not served FULL to the pinger is left out of the comparison and of the answer, and the root is
+    // taken over the streams served to it; its hash, which no honest member sends, is counted as `probe`
+    const toward = this.warrants === null ? null : from;
     let mismatch = false;
     if (hashes !== undefined) {
       for (const [stream, hash] of Object.entries(hashes)) {
-        if (hash instanceof Uint8Array && this.servesStream(stream) && !this.sameStream(stream, trie, hash)) {
+        if (!(hash instanceof Uint8Array) || !this.servesStream(stream)) {
+          continue;
+        }
+        if (toward !== null && !this.fullTo(stream, from)) {
+          this.withhold("probe", from, stream);
+          continue;
+        }
+        if (!mismatch && !this.sameStream(stream, trie, hash)) {
           mismatch = true;
-          break;
+          if (toward === null) {
+            break;
+          }
         }
       }
     } else if (ping["root"] instanceof Uint8Array) {
       const root = ping["root"];
-      mismatch = !equals(this.rootDigest(trie), root) && !equals(this.rootDigest(!trie), root);
+      mismatch = !equals(this.rootDigest(trie, toward), root) && !equals(this.rootDigest(!trie, toward), root);
     }
-    const probe = this.probeDigests(trie);
-    answer(wire.probeBody("ACK", ping["nonce"] as number | bigint, probe.root, probe.hashes));
+    if (bare) {
+      // D29c: an acknowledgement that crosses a relay carries no stream hash, so no closed space's fingerprint crosses
+      // a member without read
+      answer(wire.ackBody(ping["nonce"] as number | bigint));
+    } else {
+      const probe = this.probeDigests(trie, toward);
+      answer(wire.probeBody("ACK", ping["nonce"] as number | bigint, probe.root, probe.hashes));
+    }
     const now = this.now();
     // As Java's node, a probe opens a round only while this peer's own rounds have backed off: a peer that reconciles
     // at its usual pace repairs the difference there, and a probe's round would only double it (SPEC §5.2).

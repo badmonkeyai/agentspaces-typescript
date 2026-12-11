@@ -124,6 +124,25 @@ test("a fold of another entry does not end the take's settle window, so a rival 
   }
 });
 
+test("two concurrent takes by one holder on one peer win once (2026-12-06)", async () => {
+  // The Python take let both win (claims of one holder and epoch, 2026-12-06). This take merges its claim before it
+  // yields, so the second sees the first's claim and the race did not reproduce here; the win rule now also checks
+  // the claim is its own, told apart by its stamp, as every client's does, and this test guards it.
+  for (let round = 0; round < 5; round++) {
+    const peer = new Member();
+    try {
+      const id = peer.writeEntry("tasks", TASK, { job: round }, "w", 30 * MINUTE);
+      const won = await Promise.all([
+        peer.takeEntry("tasks", TASK, "worker", MINUTE, 300, 1_500),
+        peer.takeEntry("tasks", TASK, "worker", MINUTE, 300, 1_500),
+      ]);
+      assert.deepEqual(won.filter((w) => w !== null), [id], `round ${round}: ${JSON.stringify(won)}`);
+    } finally {
+      peer.close();
+    }
+  }
+});
+
 test("a take whose lease cannot outlast its settle window and follow-up wait is refused at once, and one whose lease can is won", async () => {
   const writer = new Member();
   const taker = new Member();

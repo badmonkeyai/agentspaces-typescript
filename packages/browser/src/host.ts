@@ -433,6 +433,11 @@ export class ResidentHost {
     registerBrowserDialers(peer);
     peer.timers = platform({ residency: "resident", keys: this.keys }).timers;
     peer.resourceHints["js.residency"] = "resident"; // JS-R-07: what this host is, for operators; never trusted for safety
+    if (config.authz !== undefined) {
+      // SPEC §7.5a (AZ-G-07): before the first dial, so the first self-advertisement carries the roles hint
+      peer.enableWarrants({ founder: config.authz.founder, grants: config.authz.grants,
+        credentialHints: config.authz.credentialHints });
+    }
     this.peer = peer;
     if (config.content !== undefined) {
       await this.buildContent(config.content, config.group, peer);

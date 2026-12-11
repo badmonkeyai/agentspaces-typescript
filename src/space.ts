@@ -564,6 +564,11 @@ export class Space {
     return ((dto["record"] as Dict | undefined)?.["spaceId"]) === this.spaceId;
   }
 
+  /** The agent this space acts and reads as: its own agent identity, else the peer's agent of `agentName`. */
+  get reader(): string {
+    return this.agent !== null ? this.agent.agentId : this.peer.identity.agent(this.agentName);
+  }
+
   // ---------------------------------------------------------------- verbs
 
   write(value: object, lease: number | string = "10m", tags: Dict = {}): string {
@@ -574,11 +579,17 @@ export class Space {
 
   /** Every live entry matching the template, with its metadata. */
   entries<T>(template: Template<T>, limit = 100, includeTaken = true): Entry<T>[] {
+    // D29h (SPEC §7.5a): on a closed space of a warranted group a read is judged for this space's agent; with no right
+    // to read any entry it fails at once, naming what it needs, and otherwise leaves out what the agent may not read
+    const readable = this.peer.readableBy(this.reader, this.name);
     const now = this.peer.now();
     const found: Entry<T>[] = [];
     for (const [entryId, dto] of this.peer.states) {
       const record = (dto["record"] as Dict | undefined) ?? {};
       if (!template.accepts(record["type"]) || !this.mine(dto) || !present(dto)) {
+        continue;
+      }
+      if (readable !== null && !readable(dto)) {
         continue;
       }
       const expires = leaseExpiryOf(dto);
@@ -709,6 +720,13 @@ export class Space {
       }
     }
     if (judging.length === 0) {
+      return true;
+    }
+    if (!this.peer.readsEntry(this.reader, this.name, dto)) {
+      // D29h: this space's agent may not read the entry, so its watchers hear nothing of it (judged once per mark)
+      for (const { judged } of judging) {
+        judged.set(entryId, (judged.get(entryId) ?? new Set<string>()).add(mark));
+      }
       return true;
     }
     const raw = this.peer.payloadOf(dto);

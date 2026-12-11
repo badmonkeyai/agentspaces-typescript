@@ -84,6 +84,23 @@ export type HostConfig = {
   auditSessions?: number;
   /** `per-entry` (the default, `wire.horizon=1`) or `legacy` (SPEC §7.3). */
   horizon?: "per-entry" | "legacy";
+  /**
+   * The group is warranted (SPEC §7.5a; srad/authorization.md AZ-G-07): the host judges by its role book and grants,
+   * reads the members' `aspace:roles` hints, carries `grants` (roles hints a launcher handed it) in its own, advertises
+   * the capability hint `wire.authz=1`, and refuses locally what the book refuses. `founder` roots every right. Absent,
+   * the group is a legacy group and the host advertises no `wire.authz`.
+   */
+  authz?: AuthzConfig;
+};
+
+/** A warranted group's settings for the host (Java's `agentspaces.groups[].authz`). */
+export type AuthzConfig = {
+  /** The founder's PeerID, the root of standing. */
+  founder: string;
+  /** `aspace:roles` texts: base64url of 1 to 4 signed role grants. */
+  grants?: string[];
+  /** Hint keys beside `aspace:join` whose delegated credentials prove `delegation:` subjects. */
+  credentialHints?: string[];
 };
 
 /** The host's content swarm. */

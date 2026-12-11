@@ -69,7 +69,7 @@
  */
 
 import type { OrderedLog } from "./capabilities/ordered.js";
-import { AgentIdentity, instantIso } from "./identity.js";
+import { AgentIdentity, instantIso, parseInstantMillis } from "./identity.js";
 import { CommittedSource, JoinBinding, JoinMode, Joined, ResolvedPart, pause, takenOf } from "./join.js";
 import type { Peer } from "./peer.js";
 import { Residency, platform, requireResidency } from "./platform.js";
@@ -466,6 +466,17 @@ export type BinderOptions = { agent?: AgentIdentity | null; agentName?: string; 
  * Raft client the ordered verbs claim through; `residency` is what the host
  * declares, judged at bind time against each verb (JS-R-01).
  */
+/** The tag that addresses a result to one call (SPEC §10.6, v0.1.39): a worker carries its input's onto the answer. */
+const REPLY_TAG = "aspace.reply";
+
+/** A result's tags with the input's reply tag, unless the handler set one. */
+function withReply(tags: Dict | undefined, reply: string | null): Dict | undefined {
+  if (reply === null) {
+    return tags;
+  }
+  return { [REPLY_TAG]: reply, ...(tags ?? {}) };
+}
+
 export class Binder {
   readonly agent: AgentIdentity | null;
   readonly agentName: string;
@@ -732,7 +743,7 @@ export class Binder {
   private publish(spec: Spec, consumes: string[], produces: string[], spaceBindings: Dict, actions: Dict[], ui: Dict | null = null,
                   threads: Dict[] | null = null): Dict {
     const now = this.peer.now();
-    const issued = instantIso(now - (now % 1000));
+    let issuedMillis = now - (now % 1000);
     let localName = spec.name;
     let agentKey: Uint8Array | null = null;
     let certificate: Dict | null = null;
@@ -740,8 +751,18 @@ export class Binder {
       // The card names the certified agent: its own name, as the Java binder does.
       localName = this.agent.agentId.slice(this.agent.agentId.lastIndexOf("/") + 1);
       agentKey = this.agent.publicRaw;
-      certificate = this.agent.certificateCovering(now);
+      // A card's certificate must cover the card's own issue instant (SPEC §6.1). Whole seconds round down, so a
+      // certificate made earlier in this same second does not cover it: the card then carries the certificate's own
+      // instant, as the Ruby binder does. Java drops a card its certificate does not cover.
+      certificate = this.agent.certificateCovering(issuedMillis);
+      if (certificate === null) {
+        certificate = this.agent.certificateCovering(now);
+        if (certificate !== null) {
+          issuedMillis = parseInstantMillis(certificate["issued"]);
+        }
+      }
     }
+    const issued = instantIso(issuedMillis);
     const card = wire.agentCard(this.peer.group, this.peer.identity, localName, issued, this.cardTtl,
       spec.description, spec.goals, [...new Set(consumes)], [...new Set(produces)], {}, spaceBindings,
       agentKey, actions.length > 0 ? actions : null, certificate, ui, threads);
@@ -757,7 +778,8 @@ export class Binder {
    * in its vote space; a `Tagged` written with its tags; any other value
    * written as the next entry.
    */
-  private writeResult(result: unknown, binding: Binding, fallback: Space, label = ""): string | null {
+  private writeResult(result: unknown, binding: Binding, fallback: Space, label = "",
+                      reply: string | null = null): string | null {
     if (result === null || result === undefined) {
       return null;
     }
@@ -766,7 +788,7 @@ export class Binder {
         if (Array.isArray(element)) {
           throw new Error(`${label} returned a fork inside a fork`);
         }
-        this.writeResult(element, binding, fallback, label);
+        this.writeResult(element, binding, fallback, label, reply);
       }
       return null;
     }
@@ -782,10 +804,8 @@ export class Binder {
       return null;
     }
     const target = binding.resultSpace ? this.space(String(binding.resultSpace)) : fallback;
-    if (result instanceof Tagged) {
-      return target.write(result.value, (binding.resultLease as number | string) ?? "1h", result.tags);
-    }
-    return target.write(result as object, (binding.resultLease as number | string) ?? "1h");
+    const [value, tags] = result instanceof Tagged ? [result.value, result.tags] : [result as object, undefined];
+    return target.write(value, (binding.resultLease as number | string) ?? "1h", withReply(tags, reply));
   }
 
   private move(motion: Motion, label: string): void {
@@ -862,16 +882,19 @@ export class Binder {
       return;
     }
     try {
+      // the answer carries its input's aspace.reply (SPEC §10.6, v0.1.39)
+      const record = (space.peer.states.get(taken.entryId)?.["record"] as Dict | undefined) ?? {};
+      const replyTag = ((record["tags"] as Dict | undefined) ?? {})[REPLY_TAG];
+      const reply = typeof replyTag === "string" ? replyTag : null;
       if (result === null || result === undefined || result instanceof Motion || result instanceof Contribution
           || Array.isArray(result) || binding.resultSpace) {
         // The take is finished first: a failed open or fork cannot make a
         // completed task reappear (ISSUE-Motion FR-4).
         taken.complete(null);
-        this.writeResult(result, binding, space, `${bound.name}.${method.name}`);
-      } else if (result instanceof Tagged) {
-        taken.complete(result.value, (binding.resultLease as number | string) ?? "1h", result.tags);
+        this.writeResult(result, binding, space, `${bound.name}.${method.name}`, reply);
       } else {
-        taken.complete(result as object, (binding.resultLease as number | string) ?? "1h");
+        const [value, tags] = result instanceof Tagged ? [result.value, result.tags] : [result as object, undefined];
+        taken.complete(value, (binding.resultLease as number | string) ?? "1h", withReply(tags, reply));
       }
     } catch {
       // the completion is retried by nobody: the lease lapses

@@ -50,6 +50,88 @@ async function until(condition: () => boolean, millis = 10_000): Promise<void> {
 /** The tcp seed a started host listens on. */
 const seedOf = (host: ServiceHost): Seed => parseSeed(host.addresses.get("tcp")!, 7500, null);
 
+/**
+ * Everything a test body starts (a service host, a dialled peer, a bound agent), recorded as it starts, so the test's
+ * `finally` closes it whether the body passed or failed. Before, `finally` closed only what the passing path listed,
+ * so a failed wait left sockets and timers open and the file never exited: a failure became a hang
+ * (event-loop-parity/PARITY-typescript.md open item 12). The README snippets stay verbatim.
+ */
+function tracking(): { closeAll(): Promise<void>; failed(error: unknown): never } {
+  const opened: Array<() => unknown> = [];
+  const hosts: ServiceHost[] = [];
+  const peers: Peer[] = [];
+  const duties: Array<{ host: ServiceHost; duty: object }> = [];
+  const restore: Array<() => void> = [];
+  type Methods = { [name: string]: (...args: unknown[]) => unknown };
+  const wrap = (proto: object, name: string, closer: (self: never, result: never) => () => unknown): void => {
+    const methods = proto as Methods;
+    const original = methods[name]!;
+    methods[name] = function (this: unknown, ...args: unknown[]): unknown {
+      const result = original.apply(this, args);
+      opened.push(closer(this as never, result as never));
+      return result;
+    };
+    restore.push(() => { methods[name] = original; });
+  };
+  wrap(ServiceHost.prototype, "start", (host: ServiceHost) => { hosts.push(host); return () => host.stop(); });
+  wrap(Peer.prototype, "connectAny", (peer: Peer) => { peers.push(peer); return () => peer.close(); });
+  const addDuty = ServiceHost.prototype.addDuty;
+  ServiceHost.prototype.addDuty = function (this: ServiceHost, duty) {
+    duties.push({ host: this, duty });
+    return addDuty.call(this, duty);
+  };
+  restore.push(() => { ServiceHost.prototype.addDuty = addDuty; });
+  // A bound agent's close waits for its handlers; README 2's doomed handler never returns, so it is asked, not awaited.
+  wrap(Binder.prototype, "bind", (_binder: Binder, bound: { close(): Promise<unknown> }) => () => {
+    void bound.close().catch(() => undefined);
+  });
+  /** What every host, log and peer holds now: what a failed wait was waiting on (PARITY-typescript.md item 12). */
+  const describe = (): string => {
+    const short = (id: unknown): string => (typeof id === "string" ? id.slice(0, 8) : "-");
+    const lines: string[] = [];
+    for (const host of hosts) {
+      const p = host.peer;
+      lines.push(`host ${short(p.identity.peerId)}: members ${p.members.size}, linked ${p.linkedMembers().length}, `
+        + `states ${p.states.size}, claims ${p.claims.size}`);
+    }
+    for (const { host, duty } of duties) {
+      const d = duty as { raft?: { [k: string]: any }; claimsInstalled?: number; commandsDropped?: number };
+      const r = d.raft;
+      if (r !== undefined) {
+        lines.push(`log on ${short(host.peer.identity.peerId)}: ${r.currentRole()} term ${r.currentTerm()}, committed `
+          + `${r.committed()} of ${r.logLength()}, leader ${short(r.leader())}, submits ${r.clientSubmits} (refused `
+          + `${r.clientSubmitsRefused}), lease step-downs ${r.leaseStepDowns}, claims installed ${d.claimsInstalled}, `
+          + `commands dropped ${d.commandsDropped}`);
+      }
+    }
+    for (const p of peers) {
+      lines.push(`peer ${short(p.identity.peerId)}: connected ${p.connected()}, reachable `
+        + `[${[...p.reachable].map(short).join(",")}], members ${p.members.size}, ads ${p.ads.size}, states `
+        + `${p.states.size}, claims ${[...p.claims.values()].map((c) => `${short((c["claim"] as { holder?: string }).holder)}`
+        + `@${(c["claim"] as { epoch?: number }).epoch}`).join(",")}`);
+    }
+    return lines.join("\n");
+  };
+  return {
+    failed(error: unknown): never {
+      if (error instanceof Error) {
+        error.message += `\n${describe()}`;
+      }
+      throw error;
+    },
+    async closeAll(): Promise<void> {
+      restore.forEach((r) => r());
+      for (const close of opened.reverse()) {
+        try {
+          await close();
+        } catch {
+          // closing what a failed body left half-open; the failure itself is what the test reports
+        }
+      }
+    },
+  };
+}
+
 // readme: begin types
 @entry("com.acme.Task#v1")
 class Task { constructor(public topic = "", public priority = 0) {} }
@@ -59,7 +141,7 @@ class Finding { constructor(public topic = "", public summary = "") {} }
 // readme: end types
 
 test("README 1: an agent on one peer takes what another peer writes, through a Node service host", async () => {
-  const open: Array<{ close(): unknown }> = [];
+  const opened = tracking();
   try {
     // readme: begin agent
     @agent("summarizer", { description: "Summarizes tasks" })
@@ -83,16 +165,15 @@ test("README 1: an agent on one peer takes what another peer writes, through a N
     const finding = await tasks.read(new Template(Finding), "30s");  // the agent's return value is the next entry
     assert.equal(finding?.summary, "summary of tuple spaces");
     // readme: end agent
-    open.push(bound, worker, writer, { close: () => hub.stop() });
+  } catch (error) {
+    opened.failed(error);
   } finally {
-    for (const o of open) {
-      await o.close();
-    }
+    await opened.closeAll();
   }
 });
 
 test("README 2: a crashed worker's take reappears and a second worker finishes it", async () => {
-  const open: Array<{ close(): unknown }> = [];
+  const opened = tracking();
   try {
     // readme: begin crash
     @agent("doomed")
@@ -130,16 +211,15 @@ test("README 2: a crashed worker's take reappears and a second worker finishes i
     const finding = await tasks.read(new Template(Finding), "30s");
     assert.equal(finding?.summary, "finished by the rescuer");
     // readme: end crash
-    open.push(bound, rescuer, writer, { close: () => hub.stop() });
+  } catch (error) {
+    opened.failed(error);
   } finally {
-    for (const o of open) {
-      await o.close();
-    }
+    await opened.closeAll();
   }
 });
 
 test("README 3: two clerks confirm every order exactly once through an ordered log of two Node voters", async () => {
-  const open: Array<{ close(): unknown }> = [];
+  const opened = tracking();
   try {
     // readme: begin ordered
     @agent("clerk")
@@ -187,10 +267,9 @@ test("README 3: two clerks confirm every order exactly once through an ordered l
     const confirmed = [...clerks[0].confirmed, ...clerks[1].confirmed].sort();
     assert.deepEqual(confirmed, ["o-1", "o-2", "o-3"]);               // each order once, fleet-wide
     // readme: end ordered
-    open.push(...bounds, ...peers, writer, ...voters.map((v) => ({ close: () => v.stop() })));
+  } catch (error) {
+    opened.failed(error);
   } finally {
-    for (const o of open) {
-      await o.close();
-    }
+    await opened.closeAll();
   }
 });

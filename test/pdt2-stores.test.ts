@@ -28,6 +28,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { fromHex } from "../src/bytes.js";
+import * as cids from "../src/pdt/cids.js";
 import { dumps } from "../src/cbor.js";
 import { instantIso } from "../src/identity.js";
 import * as records from "../src/records.js";
@@ -114,6 +115,27 @@ test("PDT 2 phase 7: storeFor writes one SignedPin its requester signed, naming 
     assert.ok(Number((recordOf["lease"] as Dict)["expiresAtMillis"]) <= now + stores.PIN_ENTRY_LEASE_MILLIS + 1000);
     assert.ok(a.pdt.exchange!.heldRoots().includes(root), "the requester holds the tree so the store can fetch it");
     assert.throws(() => requester.storeFor(root, { copies: 1, tier: "glacier" }, 60), /no content store fits/);
+  } finally {
+    closeAll(nodes);
+  }
+});
+
+test("PDT 2 stores: a small blob's raw root is pinned as a tree, as the Java facade pins it (the content packs store test of 2026-12-08)", async () => {
+  const nodes = fleetOf([{}, {}]);
+  const [a, s1] = nodes as [Node, Node];
+  try {
+    publishStore(s1, "one");
+    await run(nodes, 1);
+    const blob = pdt.PBlob.of(new TextEncoder().encode("a small file of one chunk"), a.pdt.store);
+    const root = blob.root;
+    assert.equal(cids.parse(root).codec, cids.RAW, "a raw root");
+    const requester = new pdt.stores.Stores(a.pdt.exchange!, a.peer.identity);
+    assert.equal(requester.kindOf(root), "tree");
+    const pinning = requester.storeFor(root, { copies: 1 }, 24 * 3600);
+    await run(nodes, 2);
+    const signed = storeRecords.decodeSignedPin(s1.peer.payloadOf(s1.peer.states.get(pinning.entryId)!)!);
+    assert.equal((signed["pin"] as Dict)["kind"], "tree");
+    assert.throws(() => requester.kindOf(cids.of(new TextEncoder().encode("nothing held"), cids.RAW)), /no manifest/);
   } finally {
     closeAll(nodes);
   }

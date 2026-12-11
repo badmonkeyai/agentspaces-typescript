@@ -19,20 +19,49 @@
  * the fleet's AgentCards declare, each a take binding (a task space and the
  * schema it consumes and produces), invoked by writing the input into the
  * task space and awaiting the correlated result.
+ *
+ * Two kinds are invoked here (SPEC §10.6): a `take`, written untagged, and an
+ * `embabel-action` that names its space, an addressed take written with the tag
+ * `aspace.action=<agent>.<action>` so only the addressed action claims it. Every
+ * input also carries `aspace.reply=<uuid>`; a result that carries a reply tag
+ * answers this call only when the tag is this call's, and a result without one
+ * (a worker that copies no tags) is matched by shared fields, as before. It
+ * carries `aspace.caller-peer=<this peer's id>` too: a served Spring AI Agent
+ * takes cancels and answers for the run only from that peer or its own replicas.
  */
 
+import { randomUuid } from "../bytes.js";
 import type { AgentIdentity } from "../identity.js";
 import type { Peer } from "../peer.js";
 import { EntryType, Space, Template, toPayload } from "../space.js";
 import type { Dict } from "../wire.js";
 
+/** The kinds an input entry invokes here (SPEC §10.6). */
+export const TAKE = "take";
+export const EMBABEL_ACTION = "embabel-action";
+/** The reserved tag that addresses an implied take, and the tag that addresses a result to one call. */
+export const ACTION_TAG = "aspace.action";
+export const REPLY_TAG = "aspace.reply";
+/** The tag naming the calling peer: only it (or the serving's replicas) may cancel or answer the run it starts. */
+export const CALLER_PEER_TAG = "aspace.caller-peer";
+
+/** One invocable action; `tags` are the tags every input carries, the address of an implied take, else none. */
 export type RemoteAction = { card: Dict; agent: string; name: string; description: string;
-  consumes: string; produces: string; space: string };
+  consumes: string; produces: string; space: string; tags?: Dict };
 
 /**
- * Every invocable action the cached cards declare: a declared `take` action
- * with one consumed and one produced schema and a space, or, for a card
- * without declared actions, each (consumes, produces, binding) pair.
+ * The tag an addressed take claims (SPEC §10.6): `aspace.action=<agent>.<action>`, the agent's local name and the
+ * action's name without an overload suffix, as the Java and Rust registries write it.
+ */
+export function addressTags(agent: string, actionName: string): Dict {
+  return { [ACTION_TAG]: `${agent.slice(agent.lastIndexOf("/") + 1)}.${actionName.split("(")[0]}` };
+}
+
+/**
+ * Every invocable action the cached cards declare: a declared `take`, or an
+ * `embabel-action` that names its space, with one consumed and one produced
+ * schema and a space; or, for a card without declared actions, each
+ * (consumes, produces, binding) pair.
  */
 export function actions(peer: Peer): RemoteAction[] {
   const found: RemoteAction[] = [];
@@ -43,9 +72,12 @@ export function actions(peer: Peer): RemoteAction[] {
       for (const a of declared) {
         const consumes = (a["consumes"] as string[]) ?? [];
         const produces = (a["produces"] as string[]) ?? [];
-        if (a["kind"] === "take" && a["space"] && consumes.length === 1 && produces.length === 1) {
-          found.push({ card, agent, name: String(a["name"]), description: String(a["description"] || card["description"] || ""),
-            consumes: consumes[0]!, produces: produces[0]!, space: String(a["space"]) });
+        const kind = a["kind"];
+        if ((kind === TAKE || kind === EMBABEL_ACTION) && a["space"] && consumes.length === 1 && produces.length === 1) {
+          const name = String(a["name"]);
+          found.push({ card, agent, name, description: String(a["description"] || card["description"] || ""),
+            consumes: consumes[0]!, produces: produces[0]!, space: String(a["space"]),
+            tags: kind === EMBABEL_ACTION ? addressTags(agent, name) : {} });
         }
       }
       continue;
@@ -73,9 +105,11 @@ export type InvokeOptions<T> = { resultType?: EntryType<T>; timeoutMillis?: numb
   lease?: number | string; agent?: AgentIdentity | null; agentName?: string };
 
 /**
- * Writes `value` into the action's task space and resolves with the first
- * result (of the produced schema, decoded as `resultType` when given) not
- * present before the write whose shared fields match; null at the timeout.
+ * Writes `value` into the action's task space, with the action's address tags
+ * and a reply tag, and resolves with the first result (of the produced schema,
+ * decoded as `resultType` when given) not present before the write that carries
+ * this call's reply tag, or carries none and matches on shared fields; null at
+ * the timeout.
  */
 export async function invoke<T = Dict>(peer: Peer, action: RemoteAction, value: object,
                                        options: InvokeOptions<T> = {}): Promise<T | null> {
@@ -86,12 +120,25 @@ export async function invoke<T = Dict>(peer: Peer, action: RemoteAction, value: 
   const template = new Template<T>(options.resultType ?? (action.produces as EntryType<T>));
   const input = toPayload(value);
   const baseline = new Set(results.entries(template, 1_000).map((e) => e.entryId));
-  taskSpace.write(value, options.lease ?? "10m");
+  const reply = randomUuid().replaceAll("-", "");
+  const tags: Dict = { ...(action.tags ?? {}), [REPLY_TAG]: reply };
+  const caller = (peer as { identity?: { peerId?: string } }).identity?.peerId;
+  if (caller) {
+    tags[CALLER_PEER_TAG] = caller;
+  }
+  taskSpace.write(value, options.lease ?? "10m", tags);
   const deadline = peer.monotonic() + (options.timeoutMillis ?? 30_000); // a local period, on the peer's clock
   while (peer.monotonic() < deadline) {
     for (const e of results.entries(template, 1_000)) {
       if (baseline.has(e.entryId)) {
         continue;
+      }
+      const tagged = (e.tags ?? {})[REPLY_TAG];
+      if (tagged !== undefined && tagged !== null) {
+        if (tagged === reply) {
+          return e.value;
+        }
+        continue; // another call's answer
       }
       if (sharedFields(input, toPayload(e.value as object))) {
         return e.value;

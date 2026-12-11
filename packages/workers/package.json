@@ -1,6 +1,6 @@
 {
   "name": "@agentspaces/workers",
-  "version": "0.6.0",
+  "version": "0.8.0",
   "description": "The cell host of the AgentSpaces JavaScript client (srad/agentspaces-js.md §3.8, §4.5, §4.7): Durable Object cells on celld, workerd, and Cloudflare — the connector cell with its manifest and providers, once(), and the agent cell.",
   "license": "Apache-2.0",
   "type": "module",

@@ -1526,7 +1526,10 @@ export class TreeExchange {
     this.levelOption = options.level ?? PDT_LEVEL;
     this.sketches = new SketchServer(() => this.heldRoots(), () => this.peer.now());
     this.server = new TreeServer(store, {
-      mayServe: (from, cid) => this.mayServe === null || this.mayServe(from, cid),
+      // D29d (SPEC §7.5a): a tree root a closed space's entry references goes only to its readers; inner nodes fetched
+      // by CID are tied to no space and are served as before (D29j, until per-space keys)
+      mayServe: (from, cid) => (this.peer.warrants === null || this.peer.servesPayload(from, cid))
+        && (this.mayServe === null || this.mayServe(from, cid)),
       withinUploadBudget: () => true,
       seal: (to, req, nodes, missing) => this.seal(to, req, nodes, missing),
       send: (to, message) => this.send(to, message),

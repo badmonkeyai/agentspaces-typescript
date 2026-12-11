@@ -1,0 +1,416 @@
+/*
+ * Copyright 2026 Bad Monkey, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The warrants in the TypeScript peer (SPEC §7.5a; srad/authorization.md phase 2, AZ-G-07, AZ-J-08), on TypeScript
+ * peers alone, with frames handed from one peer to the next on one settable clock (no sockets, no sleeps). A founder
+ * and a member form a warranted group; a third peer that does not judge (a patched or legacy client, the spoiler)
+ * writes what the book forbids, and the replicas refuse it per entry. Covered: the capability hint, closed until the
+ * book arrives (D27) and the judgement again when it does, postures and the local refusal, attested tags, takes of
+ * another's entry, the roles hint, the delegation proof under `aspace:join` with its expiry, and the D25 signer keys.
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { toHex } from "../src/bytes.js";
+import { Identity } from "../src/identity.js";
+import { Peer, SpaceAdmissionError } from "../src/peer.js";
+import type { Repeating, TimerPort } from "../src/platform.js";
+import * as social from "../src/social.js";
+import * as w from "../src/warrants.js";
+import * as wire from "../src/wire.js";
+import type { Dict } from "../src/wire.js";
+import "../src/node/index.js";
+
+const GROUP = "zTsWarrants";
+const NOW = 1_800_000_000_000;
+const JOB = "com.acme.Job#v1";
+const LINE = "com.acme.ChatLine#v1";
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+
+class ManualTimers implements TimerPort {
+  setTimeout(): unknown {
+    return null;
+  }
+
+  clearTimeout(): void {
+    // nothing is scheduled
+  }
+
+  every(): Repeating {
+    return { lastDriftMillis: 0, lateRuns: 0, stop: () => {} };
+  }
+}
+
+/** A peer on a shared clock: what it sends lands in `rumors`, and `hear` hands it another's. */
+class Member extends Peer {
+  readonly rumors: Uint8Array[] = [];
+  private frameCounter = 0;
+  private readonly heard = new Map<Member, number>();
+
+  constructor(readonly clock: { millis: number }, identity: Identity = Identity.generate()) {
+    super(identity, GROUP, () => clock.millis);
+    this.timers = new ManualTimers();
+    for (const space of ["jobs", "ledger", "chat"]) {
+      this.joinSpace(space);
+    }
+  }
+
+  protected override send(kind: string, body: Uint8Array): void {
+    if (kind === "RUMOR") {
+      this.rumors.push(body);
+    }
+  }
+
+  override connected(): boolean {
+    return true; // a hint change re-advertises at once, as on a live link
+  }
+
+  deliver(sender: Member, body: Uint8Array): void {
+    const stamp = `${this.clock.millis}:${this.frameCounter++}:${sender.identity.peerId}`;
+    (this as unknown as { onFrame(frame: Uint8Array): void }).onFrame(wire.encodeFrame(
+      wire.envelope(GROUP, "RUMOR", sender.identity.peerId, stamp, body, this.identity.peerId), sender.identity));
+  }
+
+  /** Hands this member every rumor `sender` sent since it last heard it. */
+  hear(...senders: Member[]): void {
+    for (const sender of senders) {
+      const from = this.heard.get(sender) ?? 0;
+      for (const body of sender.rumors.slice(from)) {
+        this.deliver(sender, body);
+      }
+      this.heard.set(sender, sender.rumors.length);
+    }
+  }
+
+  /** Hands this member the rumors `sender` sent from `from` on, again: anti-entropy offering them once more. */
+  reoffer(sender: Member, from: number): void {
+    for (const body of sender.rumors.slice(from)) {
+      this.deliver(sender, body);
+    }
+  }
+
+  hintsOf(other: Member): Dict {
+    return (this.members.get(other.identity.peerId)?.["resourceHints"] ?? {}) as Dict;
+  }
+
+  holds(entryId: string): boolean {
+    return this.states.has(entryId);
+  }
+
+  digestText(space: string): string {
+    return new TextDecoder().decode(this.spaceDigest(space));
+  }
+
+  spaceIdOf(entryId: string): string {
+    return String(((this.states.get(entryId) ?? {})["record"] as Dict)["spaceId"]);
+  }
+
+  /** Signs a claim on `entryId` as its agent `worker` and sends it, bypassing any local check (a spoiler's take). */
+  claim(entryId: string, spaceId: string, space: string, worker = "worker"): void {
+    const holder = this.identity.agent(worker);
+    const claim = wire.takeClaim(entryId, spaceId, 1, `${this.clock.millis}:0:${holder}`, holder, 0.0,
+      this.clock.millis + 10 * MINUTE);
+    this.rumors.push(wire.rumorBody(`space:${space}`, `c:${entryId}:${this.clock.millis}`, 6,
+      wire.claimDelta(entryId, wire.signedClaim(claim, this.identity, null))));
+  }
+}
+
+/** The founder's book: jobs guarded, ledger closed, chat guarded attesting `subject`; workers take any job. */
+function writeBook(founder: Member, delegationKeys: string[] | null = null): w.RoleBook {
+  return founder.warrants!.writeBook({
+    defaultPosture: "guarded",
+    roles: {
+      worker: { say: "Takes jobs", grants: ["take jobs any"] },
+      door: { say: "Writes chat lines for a person", grants: ["write chat own stamp subject"] },
+    },
+    spaces: { jobs: { posture: "guarded" }, ledger: { posture: "closed" }, chat: { posture: "guarded", attested: ["subject"] } },
+    delegationKeys,
+  });
+}
+
+function group(): { clock: { millis: number }; f: Member; m: Member; x: Member } {
+  const clock = { millis: NOW };
+  const f = new Member(clock);
+  const m = new Member(clock);
+  const x = new Member(clock); // judges nothing: the patched peer whose writes bypass every local check
+  f.enableWarrants({ founder: f.identity.peerId });
+  m.enableWarrants({ founder: f.identity.peerId });
+  return { clock, f, m, x };
+}
+
+test("a warranted peer advertises wire.authz=1 and a legacy peer does not (AZ-J-08, AZ-G-01)", () => {
+  const { f, m, x } = group();
+  for (const p of [f, m, x]) {
+    p.introduce();
+  }
+  m.hear(f, x);
+  f.hear(m);
+  assert.equal(m.hintsOf(f)[w.AUTHZ_HINT], "1");
+  assert.equal(m.hintsOf(x)[w.AUTHZ_HINT], undefined, "a legacy peer claims no capability it does not use");
+  assert.deepEqual(Object.keys(m.hintsOf(x)).filter((k) => k.startsWith("wire.authz") || k.startsWith("aspace:roles")), []);
+  assert.equal(f.hintsOf(m)[w.AUTHZ_HINT], "1");
+  assert.equal(f.hintsOf(m)[w.ROLES_HINT], undefined, "a member with no grant carries no roles hint");
+});
+
+test("two TypeScript peers form a warranted group and a member's forbidden write is refused locally and at the replica", () => {
+  const { f, m, x } = group();
+  // D27: before the book, every space but warrants is closed, and only the founder acts.
+  assert.equal(m.warrants!.posture("jobs"), "closed");
+  assert.throws(() => m.writeEntry("jobs", JOB, { n: 1 }, "w"), (e: unknown) =>
+    e instanceof SpaceAdmissionError && /no counted role book yet.*\(D27\)/.test(e.message));
+  writeBook(f);
+  m.hear(f);
+  assert.equal(m.warrants!.book()?.version, 1n, "the member counts the founder's book");
+  assert.equal(m.warrants!.posture("ledger"), "closed");
+  assert.equal(m.warrants!.posture("anything"), "guarded", "the book's default");
+
+  // A guarded space: a member writes its own entries; the founder's replica merges them.
+  const own = m.writeEntry("jobs", JOB, { n: 1 }, "w");
+  f.hear(m);
+  assert.ok(f.holds(own));
+
+  // A closed space: refused here, before anything is sent, naming what it needs.
+  const sent = m.rumors.length;
+  assert.throws(() => m.writeEntry("ledger", JOB, { n: 2 }, "w"), (e: unknown) =>
+    e instanceof SpaceAdmissionError && /write ledger\/Job#v1 own needs role officer; posture closed/.test(e.message));
+  assert.equal(m.rumors.length, sent, "nothing went out");
+
+  // The spoiler's bypassing write into the closed space: every warranted replica refuses it per entry, uncounted as
+  // a strike, and acknowledges it in its digest so partners stop offering it.
+  const forbidden = x.writeEntry("ledger", JOB, { n: 3 }, "w");
+  const allowed = x.writeEntry("jobs", JOB, { n: 4 }, "w");
+  f.hear(x);
+  m.hear(x);
+  for (const replica of [f, m]) {
+    assert.equal(replica.holds(forbidden), false, "the forbidden entry is held by no warranted replica");
+    assert.ok(replica.holds(allowed), "its own write into a guarded space lands");
+    assert.ok(replica.warrants!.index.refusals.count("ledger", "write", "no-grant") >= 1);
+    assert.match(replica.digestText("ledger"), new RegExp(`a:e:${forbidden}=`));
+  }
+  assert.ok(x.holds(forbidden), "the spoiler's own replica holds what it wrote");
+});
+
+test("closed until the book arrives (D27): a refused entry is judged again when the book counts (AZ-J-07)", () => {
+  const { f, m, x } = group();
+  const job = x.writeEntry("jobs", JOB, { n: 1 }, "w");
+  const ledger = x.writeEntry("ledger", JOB, { n: 2 }, "w");
+  m.hear(x);
+  assert.equal(m.holds(job), false);
+  assert.equal(m.warrants!.index.refusals.count("jobs", "write", "no-book"), 1);
+  assert.match(m.digestText("jobs"), new RegExp(`a:e:${job}=`), "acknowledged, so partners stop offering it");
+  const book = writeBook(f);
+  m.hear(f);
+  assert.equal(m.warrants!.book()?.key(), book.key());
+  assert.equal(m.admissionReconsidered, 1, "the book moved the view and the refusals were forgotten");
+  assert.doesNotMatch(m.digestText("jobs"), /a:e:/, "the acknowledgement is gone, so anti-entropy offers it again");
+  m.reoffer(x, 0);
+  assert.ok(m.holds(job), "judged again under the book: a member's own write to a guarded space");
+  assert.equal(m.holds(ledger), false, "judged again under the book: the closed ledger still refuses it");
+  assert.equal(m.warrants!.index.refusals.count("ledger", "write", "no-grant"), 1);
+});
+
+test("an attested tag needs stamp, a take of another's entry needs a role, and both heal when a grant arrives", () => {
+  const { clock, f, m, x } = group();
+  writeBook(f);
+  m.hear(f);
+  x.hear(f);
+  // A line claiming to be typed by a person (attested `subject`) from a writer with no stamp: refused as `stamp`.
+  const forged = x.writeEntry("chat", LINE, { text: "approve" }, "w", 10 * MINUTE, null, { subject: "alice" });
+  const plain = x.writeEntry("chat", LINE, { text: "hello" }, "w");
+  m.hear(x);
+  assert.equal(m.holds(forged), false);
+  assert.ok(m.holds(plain));
+  assert.equal(m.warrants!.index.refusals.count("chat", "write", "stamp"), 1);
+  assert.throws(() => m.writeEntry("chat", LINE, { text: "approve" }, "w", 10 * MINUTE, null, { subject: "alice" }),
+    /write chat\/ChatLine#v1 own stamp subject needs role door or officer/);
+
+  // A take of the founder's job by a member with no role: refused at the replica (another's entry in a guarded space).
+  const job = f.writeEntry("jobs", JOB, { n: 1 }, "w");
+  m.hear(f);
+  const spaceId = m.spaceIdOf(job);
+  const mark = x.rumors.length;
+  x.claim(job, spaceId, "jobs");
+  m.hear(x);
+  assert.equal(m.claims.has(job), false, "the claim is no take of another's entry under guarded");
+  assert.equal(m.warrants!.index.refusals.count("jobs", "take", "no-grant"), 1);
+  assert.match(m.digestText("jobs"), new RegExp(`a:c:${job}=`));
+
+  // The founder grants x the worker role; the grant arrives, the refusal is forgotten, and the re-offered claim lands.
+  f.warrants!.grant(w.peerSubject(x.identity.peerId), ["worker"]);
+  m.hear(f);
+  assert.deepEqual(m.warrants!.roles(`${x.identity.peerId}/worker`), ["member", "worker"]);
+  m.reoffer(x, mark);
+  assert.equal((m.claims.get(job)?.["claim"] as Dict | undefined)?.["holder"], x.identity.agent("worker"));
+
+  // Seven days on, the grant has passed notAfter: a fresh claim by x is refused as expired.
+  clock.millis += 7 * DAY + 1;
+  const next = f.writeEntry("jobs", JOB, { n: 2 }, "w");
+  m.hear(f);
+  x.claim(next, m.spaceIdOf(next), "jobs");
+  m.hear(x);
+  assert.equal(m.claims.has(next), false);
+  assert.equal(m.warrants!.index.refusals.count("jobs", "take", "expired"), 1);
+});
+
+test("a grant a launcher handed the member rides its aspace:roles hint and counts at the founder's replica", () => {
+  const { f, m, x } = group();
+  writeBook(f);
+  const grant = f.warrants!.signGrant(w.peerSubject(x.identity.peerId), ["worker"]);
+  // x is now a warranted peer, launched with the grant (GrantSource): it carries it in its hint.
+  x.enableWarrants({ founder: f.identity.peerId, grants: [w.hint([grant])] });
+  x.introduce();
+  assert.equal(x.warrants!.publishedHint, w.hint([grant]));
+  m.hear(f, x);
+  f.hear(x);
+  for (const replica of [f, m]) {
+    assert.equal(replica.hintsOf(x)[w.ROLES_HINT], w.hint([grant]));
+    assert.deepEqual(replica.warrants!.roles(`${x.identity.peerId}/a`), ["member", "worker"], "read from the hint");
+  }
+  const job = f.writeEntry("jobs", JOB, { n: 1 }, "w");
+  m.hear(f);
+  x.claim(job, m.spaceIdOf(job), "jobs");
+  m.hear(x);
+  f.hear(x);
+  assert.ok(m.claims.has(job), "a worker takes another's job");
+  assert.ok(f.claims.has(job), "at the founder's replica too");
+});
+
+test("a delegated credential under aspace:join proves delegation:<hash> until the delegation's expiry (AZ-J-09)", () => {
+  const { clock, f, m, x } = group();
+  writeBook(f);
+  m.hear(f);
+  const invite = Identity.generate();
+  const delegation = social.delegate(f.identity, GROUP, invite.publicRaw, NOW + 2 * DAY, "deploy");
+  const subject = w.delegationSubject(social.delegationHash(delegation)!);
+  f.warrants!.grant(subject, ["worker"]);
+  m.hear(f);
+  x.resourceHints[social.JOIN_HINT] = social.issueDelegated(delegation, invite, x.identity.peerId);
+  x.introduce();
+  m.hear(x);
+  assert.ok(m.warrants!.index.subjectsOf(`${x.identity.peerId}/w`, clock.millis).includes(subject));
+  assert.deepEqual(m.warrants!.roles(`${x.identity.peerId}/w`), ["member", "worker"]);
+  const job = f.writeEntry("jobs", JOB, { n: 1 }, "w");
+  m.hear(f);
+  x.claim(job, m.spaceIdOf(job), "jobs");
+  m.hear(x);
+  assert.ok(m.claims.has(job), "the delegation proves the worker");
+
+  // Past the delegation's notAfter, the subject proves nothing, though the grant is still live.
+  clock.millis = NOW + 2 * DAY;
+  const next = f.writeEntry("jobs", JOB, { n: 2 }, "w");
+  m.hear(f);
+  x.claim(next, m.spaceIdOf(next), "jobs");
+  m.hear(x);
+  assert.equal(m.claims.has(next), false);
+  assert.equal(m.warrants!.index.refusals.count("jobs", "take", "expired"), 1);
+  assert.match(m.warrants!.index.refusals.lastExplain.get("jobs take expired")!, /the delegation that proves the granted subject has expired/);
+});
+
+test("D25: a delegation signed by another key counts only while the book trusts the key", () => {
+  const { f, m, x } = group();
+  const deployer = Identity.generate(); // the platform's K2
+  const invite = Identity.generate();
+  const delegation = social.delegate(deployer, GROUP, invite.publicRaw, NOW + 2 * DAY, "deploy");
+  const subject = w.delegationSubject(social.delegationHash(delegation)!);
+  writeBook(f); // trusts no other key
+  f.warrants!.grant(subject, ["worker"]);
+  m.hear(f);
+  x.resourceHints[social.JOIN_HINT] = social.issueDelegated(delegation, invite, x.identity.peerId);
+  x.introduce();
+  m.hear(x);
+  const job = f.writeEntry("jobs", JOB, { n: 1 }, "w");
+  m.hear(f);
+  const mark = x.rumors.length;
+  x.claim(job, m.spaceIdOf(job), "jobs");
+  m.hear(x);
+  assert.equal(m.claims.has(job), false, "untrusted signer");
+  assert.equal(m.warrants!.index.refusals.count("jobs", "take", "standing"), 1);
+  writeBook(f, [toHex(deployer.publicRaw)]);
+  m.hear(f);
+  assert.equal(m.warrants!.book()?.version, 2n);
+  m.reoffer(x, mark);
+  assert.ok(m.claims.has(job), "the book now trusts the key");
+});
+
+test("only signers with standing write books and grants: a member's self-grant is refused, a forged book is dropped", () => {
+  const { f, m, x } = group();
+  writeBook(f);
+  m.hear(f);
+  // x, warranted too, grants itself officer: no standing.
+  x.enableWarrants({ founder: f.identity.peerId });
+  x.hear(f);
+  assert.throws(() => x.warrants!.grant(w.peerSubject(x.identity.peerId), ["officer"]), /standing: the signer has no standing/);
+  // A book signed by x but bypassing the local check, offered to m: refused, standing, not counted.
+  const spoiler = new Member(x.clock, x.identity);
+  const stolen = w.signBook({ group: GROUP, version: 1n << 40n, issuedAt: `${NOW}:0:${x.identity.peerId}`,
+    defaultPosture: "open" }, x.identity);
+  spoiler.writeEntry(w.SPACE, w.BOOK_TYPE, stolen.dict, "w", 10 * MINUTE);
+  m.hear(spoiler);
+  assert.equal(m.warrants!.book()?.version, 1n, "the founder's book still counts");
+  assert.equal(m.warrants!.index.refusals.count(w.SPACE, "write", "standing"), 1);
+  // Someone else's book carried by x: a forgery.
+  const carried = new Member(x.clock);
+  carried.writeEntry(w.SPACE, w.BOOK_TYPE, stolen.dict, "w", 10 * MINUTE);
+  m.hear(carried);
+  assert.equal(m.warrants!.index.refusals.count(w.SPACE, "write", "forged"), 1);
+});
+
+test("a take fails at once without a take right in the space; SPACE_READ follows the posture", async () => {
+  const { f, m } = group();
+  writeBook(f);
+  m.hear(f);
+  await assert.rejects(m.takeEntry("ledger", JOB, "w", 60_000, 1, 1), (e: unknown) =>
+    e instanceof SpaceAdmissionError && /not admitted to take on space 'ledger'/.test(e.message));
+  // In guarded jobs the member may take its own entries, so the take is not refused at once.
+  assert.ok(m.warrants!.admits(m.identity.agent("w"), "TAKE", "jobs"));
+  assert.equal(m.warrants!.permitsOperation(m.identity.agent("w"), "SPACE_READ", "ledger"), false);
+  assert.equal(m.warrants!.permitsOperation(m.identity.agent("w"), "SPACE_READ", "jobs"), true);
+  assert.equal(m.warrants!.permitsOperation(f.identity.agent("w"), "SPACE_READ", "ledger"), true, "the founder is officer");
+  assert.equal(m.warrants!.admitsRead(m.identity.agent("w"), "ledger"), false);
+});
+
+test("a warranted replica restores a snapshot's book before its entries, so they are judged under it", () => {
+  const { clock, f, m } = group();
+  writeBook(f);
+  m.hear(f);
+  const job = m.writeEntry("jobs", JOB, { n: 1 }, "w");
+  const snapshot = m.exportSnapshot();
+  (snapshot["states"] as Dict[]).reverse(); // the job first, the book last
+  const fresh = new Member(clock);
+  fresh.enableWarrants({ founder: f.identity.peerId });
+  fresh.restoreSnapshot(snapshot);
+  assert.equal(fresh.warrants!.book()?.version, 1n);
+  assert.ok(fresh.holds(job));
+  assert.equal(fresh.warrants!.index.refusals.count(), 0);
+});
+
+test("the signer renews each live grant it signed once a day, with the same lifetime (D8)", () => {
+  const { clock, f, m, x } = group();
+  writeBook(f);
+  f.warrants!.grant(w.peerSubject(x.identity.peerId), ["worker"]);
+  m.hear(f);
+  assert.equal(f.warrants!.renewDue(), 0, "nothing is a day old yet");
+  clock.millis += DAY;
+  assert.equal(f.warrants!.renewDue(), 1, "the grant is re-signed; the book is far from two thirds of its lease");
+  m.hear(f);
+  const renewed = m.warrants!.index.grant(w.peerSubject(x.identity.peerId), clock.millis)!;
+  assert.equal(renewed.version, 2n);
+  assert.equal(renewed.notAfterNanos - renewed.notBeforeNanos, BigInt(w.DEFAULT_GRANT_LIFETIME_MILLIS) * 1_000_000n);
+  assert.equal(m.warrants!.renewDue(), 0, "a member with no standing renews nothing");
+});

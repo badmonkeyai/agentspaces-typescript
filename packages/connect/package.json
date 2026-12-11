@@ -1,6 +1,6 @@
 {
   "name": "@agentspaces/connect",
-  "version": "0.6.0",
+  "version": "0.8.0",
   "description": "The connector runtime of the AgentSpaces JavaScript client (srad/agentspaces-js.md §4.7): AssetProvider, ConnectorRuntime, DataQueryClient, and the asset-invoke capability, byte-identical to agentspaces-connect-core.",
   "license": "Apache-2.0",
   "type": "module",

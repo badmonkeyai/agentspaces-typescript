@@ -1275,6 +1275,9 @@ export class Content implements BulkPayloads {
     } else if (t === REJECT) {
       this.fetches.get(root)?.onReject(sender, msg);
     } else if (t === MANIFEST_WANT) {
+      if (this.peer.warrants !== null && !this.peer.servesPayload(sender, root)) {
+        return; // D29d (SPEC §7.5a): nor the manifest of a blob a closed space references, but to its readers
+      }
       const m = this.store.manifest(root);
       if (m !== null) {
         this.send(sender, manifestReply(root, dumps(m)));
@@ -1304,7 +1307,9 @@ export class Content implements BulkPayloads {
       this.refuse(sender, want, REASON_UNKNOWN_ROOT);
       return;
     }
-    if ((this.mayServe !== null && !this.mayServe(sender, m)) || m["sealing"] !== SEALING_NONE) {
+    // D29d (SPEC §7.5a): a blob a closed space references goes only to that space's readers
+    if ((this.peer.warrants !== null && !this.peer.servesPayload(sender, root))
+        || (this.mayServe !== null && !this.mayServe(sender, m)) || m["sealing"] !== SEALING_NONE) {
       this.refuse(sender, want, REASON_POLICY);
       return;
     }
