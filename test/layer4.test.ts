@@ -26,6 +26,7 @@ import test from "node:test";
 
 import { Binder, agent, onEstimate, spaceTake } from "../src/agents.js";
 import { Aggregate, HashingEmbedder, Pipes, Semantic, Settle, actions, invoke, javaHash, textOf } from "../src/capabilities/index.js";
+import { Refused, RemoteRefused } from "../src/capabilities/remote.js";
 import type { Estimate } from "../src/capabilities/index.js";
 import { dumps, loads } from "../src/cbor.js";
 import { Identity } from "../src/identity.js";
@@ -240,7 +241,8 @@ test("a worker's answer carries its input's reply tag", async () => {
   const bound = new Binder(a).bind(new Researcher());
   try {
     const tasks = new Space(b, "tasks");
-    tasks.write(new Task("tagged", 1), "1m", { "aspace.reply": "call-7" });
+    tasks.write(new Task("tagged", 1), "1m", { "aspace.reply": "call-7",
+      "aspace.correlation": "desk:e-1/desk/research/1", "aspace.input": "abc123" });
     tasks.write(new Task("plain", 1), "1m");
     const deadline = Date.now() + 15_000;
     let found = new Map<string, Dict>();
@@ -250,7 +252,11 @@ test("a worker's answer carries its input's reply tag", async () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     assert.equal(found.get("tagged")?.["aspace.reply"], "call-7");
+    // the step tags ride along (SPEC §10.6 step tags; SCU-S-10)
+    assert.equal(found.get("tagged")?.["aspace.correlation"], "desk:e-1/desk/research/1");
+    assert.equal(found.get("tagged")?.["aspace.input"], "abc123");
     assert.equal(found.get("plain")?.["aspace.reply"], undefined);
+    assert.equal(found.get("plain")?.["aspace.correlation"], undefined);
   } finally {
     await bound.close();
   }
@@ -318,6 +324,28 @@ test("an addressed action is invoked under its tag and answered by reply tag", a
   await worker;
   // The input names the calling peer, so only it may cancel or answer the run it starts.
   assert.equal(seen["aspace.caller-peer"], b.identity.peerId);
+});
+
+test("a refused call fails at once with the refusal (SPEC §10.6, refused calls)", async () => {
+  // A worker whose rule gate refused its result answers Refused under the call's reply tag; the invoker rejects
+  // with RemoteRefused at once instead of waiting out its timeout.
+  const [a, b] = fleet() as [NetPeer, NetPeer];
+  const desk = new Space(a, "desk");
+  const worker = (async () => {
+    const taken = await desk.take(new Template(Task), "1m", "15s");
+    assert.ok(taken);
+    const tags = desk.entries(new Template(Task), 100).find((e) => e.entryId === taken.entryId)!.tags;
+    taken.complete(new Refused(1, "r1", "storm", "approval-mismatch", "the approval was for another entry"), "1m",
+      { "aspace.reply": tags["aspace.reply"] });
+  })();
+  const action = actions(cardsPeer([{ agent: "zPeer/desk", description: "", actions: [
+    { name: "rebook", kind: "take", space: "desk", consumes: ["com.acme.Task#v1"], produces: ["com.acme.Finding#v1"] },
+  ] }]))[0]!;
+  const started = Date.now();
+  await assert.rejects(invoke(b, action, new Task("storm", 1), { resultType: Finding, timeoutMillis: 20_000 }),
+    (e: unknown) => e instanceof RemoteRefused && e.refused.kind === "approval-mismatch" && e.refused.unit === "r1");
+  assert.ok(Date.now() - started < 15_000, "failed at once, not at the 20 s timeout");
+  await worker;
 });
 
 @agent("supervisor")

@@ -97,7 +97,7 @@ export const UNKNOWN = "unknown";
 export class ModelRequest {
   constructor(public requestId: string | null = null, public model = "", public messages: WireMessage[] = [],
               public options: WireOptions | null = null, public tools: WireToolDefinition[] = [],
-              public stream = false, public requester: string | null = null) {}
+              public stream = false, public requester: string | null = null, public run = "") {}
 }
 
 /** A server's whole answer, or `error`; it completes the take of the request. */
@@ -202,7 +202,7 @@ const FIELDS: { [record: string]: ReadonlyArray<readonly [string, Kind]> } = {
   WireGeneration: [["output", "@WireMessage"], ["finishReason", "s"]],
   WireUsage: [["promptTokens", "i"], ["completionTokens", "i"], ["totalTokens", "i"]],
   ModelRequest: [["requestId", "s"], ["model", "s0"], ["messages", "[WireMessage"], ["options", "@WireOptions"],
-    ["tools", "[WireToolDefinition"], ["stream", "b"], ["requester", "s"]],
+    ["tools", "[WireToolDefinition"], ["stream", "b"], ["requester", "s"], ["run", "s0"]],
   ModelResponse: [["requestId", "s"], ["model", "s"], ["generations", "[WireGeneration"], ["usage", "@WireUsage"],
     ["error", "s"], ["servedBy", "s"], ["attempt", "n"]],
   ModelChunk: [["requestId", "s"], ["attempt", "n"], ["seq", "n"], ["deltas", "[WireGeneration"], ["last", "b"],

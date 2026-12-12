@@ -469,12 +469,30 @@ export type BinderOptions = { agent?: AgentIdentity | null; agentName?: string; 
 /** The tag that addresses a result to one call (SPEC §10.6, v0.1.39): a worker carries its input's onto the answer. */
 const REPLY_TAG = "aspace.reply";
 
-/** A result's tags with the input's reply tag, unless the handler set one. */
-function withReply(tags: Dict | undefined, reply: string | null): Dict | undefined {
+/**
+ * The input tags a worker carries onto its answer (SPEC §10.6): the reply tag, and the step tags a resumed caller finds
+ * an earlier attempt's answer by (srad/springai-callback-updates.md SCU-S-10).
+ */
+const CARRIED_TAGS = [REPLY_TAG, "aspace.correlation", "aspace.input"];
+
+/** The input's tags its answer carries, or null when it has none. */
+function carriedOf(inputTags: Dict | undefined): Record<string, string> | null {
+  const carried: Record<string, string> = {};
+  for (const tag of CARRIED_TAGS) {
+    const value = (inputTags ?? {})[tag];
+    if (typeof value === "string") {
+      carried[tag] = value;
+    }
+  }
+  return Object.keys(carried).length === 0 ? null : carried;
+}
+
+/** A result's tags with the input's carried tags, unless the handler set them. */
+function withReply(tags: Dict | undefined, reply: Record<string, string> | null): Dict | undefined {
   if (reply === null) {
     return tags;
   }
-  return { [REPLY_TAG]: reply, ...(tags ?? {}) };
+  return { ...reply, ...(tags ?? {}) };
 }
 
 export class Binder {
@@ -779,7 +797,7 @@ export class Binder {
    * written as the next entry.
    */
   private writeResult(result: unknown, binding: Binding, fallback: Space, label = "",
-                      reply: string | null = null): string | null {
+                      reply: Record<string, string> | null = null): string | null {
     if (result === null || result === undefined) {
       return null;
     }
@@ -882,10 +900,9 @@ export class Binder {
       return;
     }
     try {
-      // the answer carries its input's aspace.reply (SPEC §10.6, v0.1.39)
+      // the answer carries its input's aspace.reply and step tags (SPEC §10.6, v0.1.39)
       const record = (space.peer.states.get(taken.entryId)?.["record"] as Dict | undefined) ?? {};
-      const replyTag = ((record["tags"] as Dict | undefined) ?? {})[REPLY_TAG];
-      const reply = typeof replyTag === "string" ? replyTag : null;
+      const reply = carriedOf(record["tags"] as Dict | undefined);
       if (result === null || result === undefined || result instanceof Motion || result instanceof Contribution
           || Array.isArray(result) || binding.resultSpace) {
         // The take is finished first: a failed open or fork cannot make a

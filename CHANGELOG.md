@@ -4,6 +4,7 @@ What changed in the TypeScript client and its packages, newest first. The Java c
 
 ## Unreleased: 0.8.0
 
+- **Fix: a ref read the empty value while its newer versions loaded (example 33, 2026-12-12; the Python and Ruby fix of 2026-12-11).** `pdt/refs.ts`: with every live head still loading (the writer had cancelled the version this reader held, and the newer one's fetch ran slow), `heads()` was empty, `deref` the empty map, and a `swap` wrote from the empty value. A read now answers the last heads it found loaded, else the latest held version, until a newer one loads; a reader that never loaded one still reads the empty value. A linear ref whose head is taken reads as before (`test/pdt-last-loaded.test.ts`).
 - A take wins only when the winning claim is its own, by its stamp, beside holder and epoch, as the Python fix of the same day requires (the race did not reproduce here; a test guards the rule).
 
 - **Remote actions invoke `embabel-action` (SPEC §10.6, v0.1.35).** `actions(...)` now lists a declared `embabel-action` that names its space, as well as `take`, and `invoke(...)` writes its input with the tag `aspace.action=<agent>.<action>` (the action name without an overload suffix), so only the addressed implied take claims it. Before, the helper skipped the kind, so Embabel implied actions, and from AgentSpaces 0.8.0 served Spring AI Agent agents, could not be called from TypeScript. An `embabel-action` without a space and the kind `local` stay unlisted.

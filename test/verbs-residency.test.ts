@@ -28,6 +28,7 @@ import { dumps } from "../src/cbor.js";
 import { Identity } from "../src/identity.js";
 import { Peer } from "../src/peer.js";
 import { Space, Template, entry } from "../src/space.js";
+import { VirtualTime } from "../src/time.js";
 import { ChannelEvents, FrameChannel } from "../src/transport.js";
 import * as vote from "../src/vote.js";
 import * as wire from "../src/wire.js";
@@ -54,7 +55,11 @@ function peerWithChannel(): { peer: Peer; sent: Dict[]; events: ChannelEvents } 
 }
 
 test("a leased subscription lapses unless renewed, and the binder's renewal keeps it (JS-V-01)", async () => {
+  // on virtual time: with real 150 ms leases and 100 ms sleeps, a loaded machine ran the timers late and the renewed
+  // subscription lapsed before its renewal (full suite, 2026-12-12)
+  const time = new VirtualTime();
   const { peer } = peerWithChannel();
+  peer.timers = time;
   await peer.connectAny([{ host: "x", port: 1, scheme: "mem" }]);
   const space = new Space(peer, "tasks");
   const seen: string[] = [];
@@ -64,9 +69,9 @@ test("a leased subscription lapses unless renewed, and the binder's renewal keep
   short.on("close", (reason: string) => closes.push(reason));
   space.write(new Task("one", 1));
   assert.deepEqual(seen, ["one"]);
-  await new Promise((r) => setTimeout(r, 100));
+  time.advance(100);
   renewed.renew();
-  await new Promise((r) => setTimeout(r, 100));
+  time.advance(100);
   assert.equal(short.open, false, "the unrenewed subscription lapsed");
   assert.deepEqual(closes, ["lapsed"]);
   assert.equal(renewed.open, true, "the renewed one is still open");

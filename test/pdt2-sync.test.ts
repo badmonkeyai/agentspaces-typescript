@@ -219,7 +219,14 @@ test("PDT 2 phase 7: two level-2 members reconcile their held roots by negentrop
       const outcome = await pending;
       assert.deepEqual([...outcome.have].sort(), [...aOnly].sort(), `have, expected ${expected}`);
       assert.deepEqual([...outcome.need].sort(), [...bOnly].sort(), `need, expected ${expected}`);
-      assert.equal(outcome.encoding, expected === 0 ? "negentropy" : "riblt");
+      if (expected === 0) {
+        assert.equal(outcome.encoding, "negentropy");
+      } else {
+        // RIBLT runs under a random session key with a capped symbol budget, so a decode can fall back to negentropy
+        // ("riblt,negentropy"), which is the protocol's own recovery; the have/need above prove the outcome either way,
+        // and pdt_riblt_symbols pins RIBLT's bytes. The test was flaky when it pinned the exact encoding (2026-12-11).
+        assert.match(outcome.encoding, /^riblt(,negentropy)?$/, `encoding, expected ${expected}`);
+      }
     }
   } finally {
     closeAll(nodes);

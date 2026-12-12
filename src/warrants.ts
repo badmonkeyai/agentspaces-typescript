@@ -43,6 +43,10 @@
  *    which stays the vector-pinned array of grants; the expiry and the book's trusted keys (D25) apply at
  *    each judgement.
  *
+ * A take or completion of an entry the replica does not hold yet is not judged (D50, 2026-12-11): the claim waits,
+ * acknowledged like other late evidence (at most 8,192 entries, four claims each), and is judged by the entry's real
+ * writer once its record arrives, so the owner's take of its own entry lands and a stranger's is still refused.
+ *
  * A group that does not opt in never builds any of this: its frames, advertisements and records are those of a
  * legacy group, and it carries no capability hint. A warranted peer advertises `wire.authz=1`, as Java's
  * `GroupWarrants.prepare` does, so a warranted group's validator admits it.
@@ -967,6 +971,30 @@ export function grantRefusal(grant: RoleGrant, signer: Standing): string | null 
   }
 }
 
+const RANK: Record<Standing, number> = { founder: 3, officer: 2, steward: 1, none: 0 };
+
+/** WarrantRules.mayGrant (D46): the founder and an officer grant every role, a steward every role but officer. */
+export function mayGrant(signer: Standing, role: string): boolean {
+  if (signer === "founder" || signer === "officer") return true;
+  return signer === "steward" && role !== OFFICER;
+}
+
+/**
+ * WarrantRules.replaceRefusal (D46, outrank to replace, SPEC §7.5a): why a newer grant for a subject does not replace
+ * the counted one, or null when it does. It replaces only when its signer stands at least as high as the counted
+ * grant's signer and may grant every role either grant names; otherwise it is dropped as outranked, without a strike.
+ */
+export function replaceRefusal(olderSigner: Standing, olderRoles: readonly string[], newerSigner: Standing,
+                               newerRoles: readonly string[]): string | null {
+  if (RANK[newerSigner] < RANK[olderSigner]) {
+    return `outranked: a grant a ${olderSigner} signed is replaced only by a signer that stands as high`;
+  }
+  for (const role of [...olderRoles, ...newerRoles]) {
+    if (!mayGrant(newerSigner, role)) return `outranked: a ${newerSigner} may not grant ${role}, which the grants name`;
+  }
+  return null;
+}
+
 /**
  * WarrantRules.refusalAfter(book, standing, superseded): a steward signs no book with a sensitive permission and keeps
  * the officers and the delegation keys of the book counted before it.
@@ -1547,11 +1575,14 @@ export class WarrantsIndex {
     return counted;
   }
 
-  /** Per subject, the newest grant whose signer has standing and whose signer rules hold. */
+  /**
+   * Per subject, the grant that counts: each signer's newest allowed grant, folded oldest first, each replacing the
+   * counted one only when it outranks it (D46, replaceRefusal).
+   */
   private newestGrants(standing: Map<string, SignerStanding>): Map<string, RoleGrant> {
     const out = new Map<string, RoleGrant>();
     for (const [subject, bySigner] of this.grants) {
-      let best: RoleGrant | null = null;
+      const candidates: RoleGrant[] = [];
       for (const [signer, list] of bySigner) {
         const s = standing.get(signer);
         if (s === undefined) {
@@ -1560,15 +1591,21 @@ export class WarrantsIndex {
         for (let i = list.length - 1; i >= 0; i--) {
           const g = list[i]!;
           if (grantRefusal(g, s.standing) === null) {
-            if (best === null || compareGrants(g, best) > 0) {
-              best = g;
-            }
+            candidates.push(g);
             break; // the newest from this signer that its rules allow
           }
         }
       }
-      if (best !== null) {
-        out.set(subject, best);
+      candidates.sort(compareGrants);
+      let counted: RoleGrant | null = null;
+      for (const g of candidates) {
+        if (counted === null || replaceRefusal(standing.get(counted.issuer)!.standing, counted.roles,
+            standing.get(g.issuer)!.standing, g.roles) === null) {
+          counted = g;
+        }
+      }
+      if (counted !== null) {
+        out.set(subject, counted);
       }
     }
     return out;
@@ -2050,7 +2087,12 @@ export class WarrantsIndex {
       }
       const v = this.view(nowMillis);
       const s = v.standing.get(value.issuer)?.standing ?? "none";
-      const refusal = grantRefusal(value, s);
+      let refusal = grantRefusal(value, s);
+      const counted = v.newest.get(value.subject);
+      if (refusal === null && counted !== undefined && compareGrants(value, counted) > 0) {
+        // D46: a newer grant that does not outrank the counted one never counts; it verifies, so no strike
+        refusal = replaceRefusal(v.standing.get(counted.issuer)?.standing ?? "none", counted.roles, s, value.roles);
+      }
       return refusal !== null ? { counts: false, reason: reasonOf(refusal), strikes: false, explain: refusal }
         : { counts: true, reason: null, strikes: false, explain: `grant v${value.version} for ${value.subject} from a ${s}` };
     }

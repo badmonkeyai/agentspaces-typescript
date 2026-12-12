@@ -582,6 +582,8 @@ class State {
   /** The push stream this state follows, or null (P2-P-02). */
   stream: string | null = null;
   lastHeads: Head[] = [];
+  /** The last heads a read found loaded, which a read answers while every live version is still loading. */
+  loadedHeads: Head[] = [];
   previousLive = new Set<string>();
   /** The ids of every entry of the name read last, well formed or not, as Java's State.liveIds holds them. */
   liveIds = new Set<string>();
@@ -617,7 +619,10 @@ export class Ref<T = unknown> {
     return this.state.space;
   }
 
-  /** The value of the single head, or the merge of several; never writes. */
+  /**
+   * The value of the single head, or the merge of several; never writes. While every live version is still loading,
+   * the last version a read found loaded (or the latest version this reader holds), never the empty value.
+   */
   deref(): Promise<T> {
     return this.refs.deref(this.state) as Promise<T>;
   }
@@ -649,7 +654,10 @@ export class Ref<T = unknown> {
     };
   }
 
-  /** The current heads (loadable live entries no live entry supersedes). */
+  /**
+   * The current heads (loadable live entries no live entry supersedes); while every live version is still loading, the
+   * last heads a read found loaded.
+   */
   heads(): Head[] {
     return this.refs.heads(this.state);
   }
@@ -1092,7 +1100,28 @@ export class Refs {
 
   heads(state: State): Head[] {
     const live = this.liveEntries(state);
-    return headsAmong(this.withoutLateSuperseded(state, live.filter((head) => this.loadable(state, head)), live));
+    const heads = headsAmong(this.withoutLateSuperseded(state, live.filter((head) => this.loadable(state, head)), live));
+    return heads.length > 0 ? (state.loadedHeads = heads) : this.lastLoaded(state, live);
+  }
+
+  /**
+   * While every live version is still loading, the heads are the last ones a read found loaded: a reader whose fetch of
+   * the newer version runs slow (a cold fetch under load, once the writer cancelled the version it held) answers that
+   * version, never the empty value, until a newer one loads (example 33, 2026-12-11; Python and Ruby first). They are
+   * the last heads a read found loaded when this reader still holds them all, else the held version with the largest
+   * seq this reader knows, as `deref` answers a linear ref whose head is taken; none when no live version is left or
+   * this reader holds none, so a reader that never loaded a version still reads the empty value.
+   */
+  private lastLoaded(state: State, live: Head[]): Head[] {
+    if (!live.some((head) => !state.ignoredEntries.has(head.entryId))) {
+      return [];
+    }
+    const last = state.loadedHeads;
+    if (last.length > 0 && last.every((h) => this.held(h.root))) {
+      return last;
+    }
+    const latest = this.latestHeldVersion(state);
+    return latest === null ? [] : [latest];
   }
 
   /**
@@ -1158,7 +1187,8 @@ export class Refs {
         this.late(state, head.entryId, "timeout");
       }
     }
-    return headsAmong(this.withoutLateSuperseded(state, live.filter((head) => this.held(head.root)), live));
+    const heads = headsAmong(this.withoutLateSuperseded(state, live.filter((head) => this.held(head.root)), live));
+    return heads.length > 0 ? (state.loadedHeads = heads) : this.lastLoaded(state, live); // the last loaded version
   }
 
   /**

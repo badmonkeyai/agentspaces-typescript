@@ -1005,6 +1005,22 @@ export class Peer {
   private readonly admissionAcks = new Set<string>();
   /** Times the refusals above were forgotten because the warrants moved, so anti-entropy offers them again. */
   admissionReconsidered = 0;
+  /**
+   * Claims on entries this replica does not hold yet (srad/authorization.md D50), as Java's pendingClaims: a take is
+   * judged by the entry's real writer, which only its record names, so it waits here, acknowledged like other late
+   * evidence, and is judged when the record arrives ({@link applyPendingClaims}). By entry, at most
+   * DISPLACED_PER_ENTRY claims each and MAX_REFUSED_ACK entries, eldest first.
+   */
+  private readonly pendingClaims = new Map<string, { signed: Dict; committed: boolean }[]>();
+  /** Claims that arrived before their entry and waited for its record (D50). */
+  claimsHeldPending = 0;
+  /** Waiting claims judged once their entry's record arrived (D50). */
+  claimsJudgedLate = 0;
+
+  /** How many entries have claims waiting for their record now (D50). */
+  claimsPending(): number {
+    return this.pendingClaims.size;
+  }
   /** Whether {@link selfAd} is building, so a hint change it causes does not advertise from inside it. */
   private buildingSelfAd = false;
   /** SpaceIds of the space names this peer resolved, so a judgement names its space without hashing each time. */
@@ -1188,6 +1204,54 @@ export class Peer {
     }
     this.admissionAcks.clear();
     this.admissionReconsidered += 1;
+  }
+
+  /** Keeps a claim on an entry this replica does not hold yet, to be judged when its record arrives (D50). */
+  private holdPendingClaim(entryId: string, signed: Dict, committed: boolean): void {
+    let waiting = this.pendingClaims.get(entryId);
+    if (waiting === undefined) {
+      if (this.pendingClaims.size >= MAX_REFUSED_ACK) {
+        const eldest = this.pendingClaims.keys().next().value;
+        if (eldest !== undefined) {
+          this.pendingClaims.delete(eldest);
+        }
+      }
+      waiting = [];
+      this.pendingClaims.set(entryId, waiting);
+    }
+    const hash = serving.claimHash(signed["claim"] as Dict);
+    if (waiting.some((held) => serving.claimHash(held.signed["claim"] as Dict) === hash)) {
+      return;
+    }
+    if (waiting.length >= DISPLACED_PER_ENTRY) {
+      waiting.shift();
+    }
+    waiting.push({ signed, committed });
+    this.claimsHeldPending += 1;
+  }
+
+  /**
+   * Judges the claims that waited for an entry's record, now that a state carrying the record verified (D50), as
+   * Java's applyPendingClaims: each one's acknowledgement is dropped and the claim folded, admitted or refused by the
+   * entry's real writer. Runs before the arriving state is authenticated, since a completion authenticates against
+   * its holder's claim.
+   */
+  private applyPendingClaims(entryId: string, arriving: Dict): void {
+    const waiting = this.pendingClaims.get(entryId);
+    if (waiting === undefined) {
+      return;
+    }
+    this.pendingClaims.delete(entryId);
+    for (const { signed } of waiting) {
+      const line = `c:${entryId}=${serving.claimHash(signed["claim"] as Dict)}`;
+      this.admissionAcks.delete(line);
+      this.refusedAck.delete(line);
+      this.ackForgetAt.delete(line);
+    }
+    for (const { signed, committed } of waiting) {
+      this.claimsJudgedLate += 1;
+      this.foldClaim(entryId, signed, committed, arriving);
+    }
   }
 
   /** Refuses a local act the warrants refuse, naming why (ReplicatedSpace.requireEntryAdmitted). */
@@ -5132,6 +5196,11 @@ export class Peer {
     if (typeof entryId !== "string" || !dotsBoundToIssuer(dto, record)) {
       return; // fabricated provenance: drop it
     }
+    // D50: claims that came before this record are judged now, by its writer, once the record verifies, and before a
+    // completion authenticates against its holder's claim
+    if (this.pendingClaims.has(entryId) && !this.states.has(entryId) && this.recordVerifies(dto, record)) {
+      this.applyPendingClaims(entryId, dto);
+    }
     if (!this.verifyState(dto, record)) {
       if (dto["completed"] && this.rememberUnproven(entryId, dto)) {
         this.judgeDisplaced(entryId); // a displaced holder's completion whose claim came in another frame (§7.4)
@@ -5266,6 +5335,13 @@ export class Peer {
    * peer key verifies at `signedAt`, and verify under its agent key; and an
    * agent-attested party's transitions must be agent-signed (A6, v0.1.13).
    */
+  /** Whether a state's record verifies under its issuer key (the first half of {@link verifyState}). */
+  private recordVerifies(dto: Dict, record: Dict): boolean {
+    const issuerKey = dto["issuerPublicKey"];
+    return issuerKey instanceof Uint8Array && issuerKey.length === 32
+      && wire.verifyRecord(record, issuerKey, dto["agentCertificate"]);
+  }
+
   private verifyState(dto: Dict, record: Dict, proof: Dict | null = null): boolean {
     const issuerKey = dto["issuerPublicKey"];
     if (!(issuerKey instanceof Uint8Array) || issuerKey.length !== 32) {
@@ -5507,9 +5583,11 @@ export class Peer {
    * contests `current`, another holder's claim, with a stamp before now - MAX_HLC_SKEW_MILLIS -
    * CLAIM_SETTLE_WINDOW_MILLIS. The claim's stamp parses, as foldClaim refused it otherwise.
    */
-  private claimOutOfTime(entryId: string, claim: Dict, current: Dict | undefined): boolean {
+  private claimOutOfTime(entryId: string, claim: Dict, current: Dict | undefined,
+                         arriving: Dict | null = null): boolean {
     const physical = wire.parseHlc(claim["stamp"])!.physical;
-    const issued = wire.parseHlc((this.states.get(entryId)?.["record"] as Dict | undefined)?.["issued"]);
+    const issued = wire.parseHlc(((this.states.get(entryId) ?? arriving ?? undefined)?.["record"] as Dict | undefined)
+      ?.["issued"]);
     if (issued !== null && physical < issued.physical - BigInt(wire.MAX_CLAIM_PREDATES_ISSUE_MILLIS)) {
       return true;
     }
@@ -5517,7 +5595,11 @@ export class Peer {
       && physical < BigInt(Math.trunc(this.now()) - wire.MAX_HLC_SKEW_MILLIS - wire.CLAIM_SETTLE_WINDOW_MILLIS);
   }
 
-  private foldClaim(entryId: string, signed: Dict, committed = false): void {
+  /**
+   * Folds one received claim. `arriving` is the verified state whose record is arriving now, for a claim that waited
+   * for it (D50): the take is judged against that record when this replica holds none yet.
+   */
+  private foldClaim(entryId: string, signed: Dict, committed = false, arriving: Dict | null = null): void {
     // The claim is a conformed TakeClaim before the lattice sees it, so a NaN or infinite bid and a
     // non-positive epoch never reach it (ASF-033; HLC round six, 2026-11-08, F1), and a claim
     // transplanted under a foreign map key is dropped (ASF-002).
@@ -5544,12 +5626,25 @@ export class Peer {
       this.forgetRefusedAfter(line, expires + horizon.LAPSED_GRACE_MILLIS); // a claim's holders drop it past its lapse
       return;
     }
-    // SPEC §7.5a, as Java's mergeClaim: a claim needs the take scope on its entry (the held record's facts, or an
-    // unknown writer's before the record arrives); a refusal is late evidence, acknowledged until the warrants move.
+    // SPEC §7.5a, as Java's mergeClaim: a claim needs the take scope on its entry, judged by the held record's facts;
+    // a refusal is late evidence, acknowledged until the warrants move. D50: a claim on an entry this replica does not
+    // hold yet is not judged (an unknown writer would make the owner's take of its own entry look like a take of
+    // another's): it waits, acknowledged, and is judged by the entry's real writer when the record arrives.
     if (this.warrants !== null) {
       const space = this.spaceNameOfId(claim["spaceId"]);
       const holder = String(claim["holder"]);
-      if (space === null || !this.warrants.admitsEntry(holder, "TAKE", space, this.factsOf(this.states.get(entryId)))) {
+      const held = this.states.get(entryId);
+      const judged = held?.["record"] != null ? held : arriving;
+      if (space !== null && judged === null) {
+        this.holdPendingClaim(entryId, signed, committed);
+        const line = `c:${entryId}=${serving.claimHash(claim)}`;
+        this.acknowledgeAdmission(line, () => {
+          this.acknowledgeLine(line, String(claim["spaceId"]));
+          this.forgetRefusedAfter(line, expires + horizon.LAPSED_GRACE_MILLIS);
+        });
+        return;
+      }
+      if (space === null || !this.warrants.admitsEntry(holder, "TAKE", space, this.factsOf(judged ?? undefined))) {
         if (space !== null) {
           const line = `c:${entryId}=${serving.claimHash(claim)}`;
           this.acknowledgeAdmission(line, () => {
@@ -5588,7 +5683,7 @@ export class Peer {
     // log path skips them: a claim cannot predate the entry it answers by more than the drift ceiling,
     // and a claim contesting another holder's claim with a stamp older than the ceiling plus one settle
     // window is a queue-jump, since LEASE_RACE picks the lowest stamp. Each drop counts nothing.
-    if (!committed && this.claimOutOfTime(entryId, claim, current)) {
+    if (!committed && this.claimOutOfTime(entryId, claim, current, arriving)) {
       return;
     }
     if (ahead === "deferred") {

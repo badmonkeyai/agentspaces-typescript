@@ -414,3 +414,71 @@ test("the signer renews each live grant it signed once a day, with the same life
   assert.equal(renewed.notAfterNanos - renewed.notBeforeNanos, BigInt(w.DEFAULT_GRANT_LIFETIME_MILLIS) * 1_000_000n);
   assert.equal(m.warrants!.renewDue(), 0, "a member with no standing renews nothing");
 });
+
+test("D46, outrank to replace: a steward cannot demote an officer or revoke what the founder granted", () => {
+  const founder = Identity.generate();
+  const officer = Identity.generate();
+  const steward = Identity.generate();
+  const member = Identity.generate();
+  const index = new w.WarrantsIndex(GROUP, founder.peerId);
+  const iso = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
+  const grant = (signer: Identity, subject: string, roles: string[], version: bigint, at: number) => w.signGrant({
+    group: GROUP, subject, roles, book: 0, version, issuedAt: `${at}:0:${signer.peerId}`, notBefore: iso(at),
+    notAfter: iso(at + 7 * DAY) }, signer);
+  index.offerBook(w.signBook({ group: GROUP, version: 1, issuedAt: `${NOW}:0:${founder.peerId}`, defaultPosture: "guarded",
+    officers: [w.peerSubject(officer.peerId)], roles: { worker: { say: "Works", grants: ["take jobs any"] } } }, founder), NOW);
+  index.offerGrant(grant(founder, w.peerSubject(officer.peerId), ["officer"], 1n, NOW), NOW);
+  index.offerGrant(grant(officer, w.peerSubject(steward.peerId), ["steward"], 1n, NOW), NOW);
+  index.offerGrant(grant(founder, w.peerSubject(member.peerId), ["worker"], 1n, NOW), NOW);
+  const later = NOW + MINUTE;
+  for (const g of [grant(steward, w.peerSubject(officer.peerId), ["member"], 1n << 40n, later),
+    grant(steward, w.peerSubject(member.peerId), [], 2n, later)]) {
+    const v = index.judgeRecord(g, `${steward.peerId}/ts`, later);
+    assert.equal(v.counts, false);
+    assert.equal(v.reason, "outranked");
+    assert.equal(v.strikes, false);
+    index.offerGrant(g, later);
+  }
+  assert.ok(index.officers(later).includes(w.peerSubject(officer.peerId)), "PREVENTED: the officer keeps officer");
+  assert.equal(index.standing(officer.peerId, later), "officer");
+  assert.deepEqual([...index.grant(w.peerSubject(member.peerId), later)!.roles], ["worker"]);
+});
+
+test("D50: an owner's take heard before its entry lands once the entry arrives; a stranger's take of it is still refused", () => {
+  const { clock, f, m, x } = group();
+  const r = new Member(clock); // the replica that hears the takes before the entry, as after a partition
+  r.enableWarrants({ founder: f.identity.peerId });
+  writeBook(f);
+  m.hear(f);
+  r.hear(f);
+  assert.ok(r.warrants!.book() !== null);
+
+  const job = m.writeEntry("jobs", JOB, { n: 1 }, "w");
+  const written = m.rumors.length;
+  const spaceId = m.spaceIdOf(job);
+  m.claim(job, spaceId, "jobs", "w"); // the owner's own agent takes its own entry (guarded: own)
+  x.claim(job, spaceId, "jobs"); // a stranger with no role takes it too, bypassing its own check
+  const owner = m.identity.agent("w");
+
+  // The takes reach r before the entry: neither is judged yet, both wait, acknowledged.
+  r.reoffer(m, written);
+  r.hear(x);
+  assert.equal(r.holds(job), false);
+  assert.equal(r.claims.has(job), false);
+  assert.equal(r.claimsPending(), 1, "both takes wait under their entry");
+  assert.equal(r.claimsHeldPending, 2);
+  assert.equal(r.warrants!.index.refusals.count("jobs", "take", "no-grant"), 0, "nothing judged before the entry");
+  assert.equal((r.digestText("jobs").match(/a:c:/g) ?? []).length, 2, "acknowledged, so partners stop offering them");
+
+  // The entry arrives, alone (no take is offered again): each take is judged by the entry's real writer.
+  for (const body of m.rumors.slice(0, written)) {
+    r.deliver(m, body);
+  }
+  assert.ok(r.holds(job));
+  assert.equal((r.claims.get(job)?.["claim"] as Dict | undefined)?.["holder"], owner, "the owner's take lands");
+  assert.equal(r.claimsJudgedLate, 2);
+  assert.equal(r.claimsPending(), 0);
+  assert.equal(r.warrants!.index.refusals.count("jobs", "take", "no-grant"), 1, "the stranger's take is refused, counted");
+  assert.equal(r.warrants!.index.refusals.count("jobs", "take", "forged"), 0, "a late take is no forgery");
+  assert.equal((r.digestText("jobs").match(/a:c:/g) ?? []).length, 1, "only the stranger's refusal stays acknowledged");
+});

@@ -46,10 +46,25 @@ const bytes = (key: string): Uint8Array => {
 type Case = { vector: string; record: "book" | "grant"; signer: string; now?: string; verdict: string; why: string };
 /** D36 (2026-12-10): a kind case of warrants_cases, with no vector. */
 type KindCase = { record: "kind"; permission: string; schemaName: string; verdict: string; names?: string; why: string };
-const recordCases = (): Case[] => (GOLDEN["warrants_cases"] as (Case | KindCase)[])
-  .filter((c): c is Case => c.record !== "kind");
-const kindCases = (): KindCase[] => (GOLDEN["warrants_cases"] as (Case | KindCase)[])
+type ReplaceCase = { record: "replace"; olderSigner: string; olderRoles: string[]; newerSigner: string; newerRoles: string[];
+  verdict: string; why: string };
+type AnyCase = Case | KindCase | ReplaceCase;
+const recordCases = (): Case[] => (GOLDEN["warrants_cases"] as AnyCase[])
+  .filter((c): c is Case => c.record === "book" || c.record === "grant");
+const kindCases = (): KindCase[] => (GOLDEN["warrants_cases"] as AnyCase[])
   .filter((c): c is KindCase => c.record === "kind");
+const replaceCases = (): ReplaceCase[] => (GOLDEN["warrants_cases"] as AnyCase[])
+  .filter((c): c is ReplaceCase => c.record === "replace");
+
+test("every replace case replaces or is outranked as it says (D46, outrank to replace)", () => {
+  const cases = replaceCases();
+  assert.equal(cases.length, 10);
+  for (const c of cases) {
+    const r = w.replaceRefusal(c.olderSigner as w.Standing, c.olderRoles, c.newerSigner as w.Standing, c.newerRoles);
+    assert.equal(r === null ? "replaces" : "outranked", c.verdict, c.why);
+  }
+  assert.deepEqual([...new Set(cases.map((c) => c.verdict))].sort(), ["outranked", "replaces"]);
+});
 
 test("golden.json holds the 19 warrants entries of annex I.10", () => {
   const keys = Object.keys(GOLDEN).filter((k) => k.startsWith("warrants_"));

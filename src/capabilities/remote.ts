@@ -33,7 +33,7 @@
 import { randomUuid } from "../bytes.js";
 import type { AgentIdentity } from "../identity.js";
 import type { Peer } from "../peer.js";
-import { EntryType, Space, Template, toPayload } from "../space.js";
+import { EntryType, Space, Template, entry, toPayload } from "../space.js";
 import type { Dict } from "../wire.js";
 
 /** The kinds an input entry invokes here (SPEC §10.6). */
@@ -101,6 +101,23 @@ export function sharedFields(input: Dict, candidate: Dict): boolean {
   return Object.entries(input).every(([k, v]) => !(k in candidate) || candidate[k] === v);
 }
 
+/**
+ * A worker's answer to a call whose result its rule gate refused where it would be written (SPEC §10.6, refused calls):
+ * the take is finished, so the call is not retried. `kind` is the gate's decision kind.
+ */
+@entry("ai.badmonkey.agentspaces.agent.remote.Refused#v1")
+export class Refused {
+  constructor(public v = 1, public unit = "", public key = "", public kind = "", public reason = "") {}
+}
+
+/** The call was answered with {@link Refused}: the worker's rule gate refused its result. */
+export class RemoteRefused extends Error {
+  constructor(readonly refused: Refused) {
+    super(`refused (${refused.kind}): ${refused.reason}`);
+    this.name = "RemoteRefused";
+  }
+}
+
 export type InvokeOptions<T> = { resultType?: EntryType<T>; timeoutMillis?: number; resultSpace?: string;
   lease?: number | string; agent?: AgentIdentity | null; agentName?: string };
 
@@ -109,7 +126,7 @@ export type InvokeOptions<T> = { resultType?: EntryType<T>; timeoutMillis?: numb
  * and a reply tag, and resolves with the first result (of the produced schema,
  * decoded as `resultType` when given) not present before the write that carries
  * this call's reply tag, or carries none and matches on shared fields; null at
- * the timeout.
+ * the timeout. Rejects with {@link RemoteRefused} when the worker answers {@link Refused}.
  */
 export async function invoke<T = Dict>(peer: Peer, action: RemoteAction, value: object,
                                        options: InvokeOptions<T> = {}): Promise<T | null> {
@@ -128,7 +145,14 @@ export async function invoke<T = Dict>(peer: Peer, action: RemoteAction, value: 
   }
   taskSpace.write(value, options.lease ?? "10m", tags);
   const deadline = peer.monotonic() + (options.timeoutMillis ?? 30_000); // a local period, on the peer's clock
+  const refusals = new Template(Refused);
   while (peer.monotonic() < deadline) {
+    // a refusal under this call's reply tag ends the call at once (SPEC §10.6, refused calls)
+    for (const e of results.entries(refusals, 100)) {
+      if ((e.tags ?? {})[REPLY_TAG] === reply) {
+        throw new RemoteRefused(e.value);
+      }
+    }
     for (const e of results.entries(template, 1_000)) {
       if (baseline.has(e.entryId)) {
         continue;
