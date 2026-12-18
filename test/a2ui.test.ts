@@ -41,6 +41,7 @@ test("each record encodes to the Java vector's bytes, and its bytes decode to it
     ["chat_message_v3_confirm", j => a2ui.chatMessage(j)], ["chat_message_v3_answer", j => a2ui.chatMessage(j)],
     ["shared_file_v1", j => a2ui.sharedFile(j)], ["shared_file_v2", j => a2ui.sharedFile(j)],
     ["working_on_v1", j => a2ui.workingOn(j)], ["chat_progress_v1", j => a2ui.chatProgress(j)],
+    ["chat_progress_v2_failed", j => a2ui.chatProgress(j)], ["chat_progress_v2_auth", j => a2ui.chatProgress(j)],
   ];
   for (const [name, make] of cases) {
     const v = vector(name);
@@ -51,6 +52,37 @@ test("each record encodes to the Java vector's bytes, and its bytes decode to it
   assert.equal(schemaOf(a2ui.ChatMessage), "https://badmonkey.ai/agentspaces/a2ui/v1/ChatMessage");
   assert.equal(schemaOf(a2ui.ChatProgress), "https://badmonkey.ai/agentspaces/a2ui/v1/ChatProgress");
   assert.ok(!("format" in a2ui.chatMessage({ id: "m", key: "k", at: "2026-11-10T09:00:00Z" })), "a version 1 line carries no version 2 field");
+});
+
+test("ChatProgress version 2 takes message, code and the two new states; version 1 refuses them (SPEC §6.1a.7)", () => {
+  const at = "2026-11-10T09:00:00Z";
+  const v1 = a2ui.chatProgress(vector("chat_progress_v1").json);
+  assert.ok(!("message" in v1) && !("code" in v1), "a v1 line carries neither");
+  for (const state of ["rejected", "auth-required"]) {
+    assert.equal(a2ui.chatProgress({ schemaVersion: 2, key: "k", inReplyTo: "m", agent: "a", at, state }).state, state);
+    assert.throws(() => a2ui.chatProgress({ key: "k", inReplyTo: "m", agent: "a", at, state }), /version 1/);
+    assert.throws(() => a2ui.workingOn({ agent: "a", since: at, state }), /A2A task states/);
+  }
+  const bare = a2ui.chatProgress({ schemaVersion: 2, key: "k", inReplyTo: "m", agent: "a", at });
+  assert.deepEqual([bare.message, bare.code], ["", ""], "v2 turns absent into empty");
+  assert.throws(() => a2ui.chatProgress({ key: "k", inReplyTo: "m", agent: "a", at, message: "why" }), /version 1/);
+  assert.throws(() => a2ui.chatProgress({ schemaVersion: 3, key: "k", inReplyTo: "m", agent: "a", at }), /schemaVersion/);
+  assert.throws(() => a2ui.chatProgress({ schemaVersion: 2, key: "k", inReplyTo: "m", agent: "a", at, message: "x".repeat(513) }), /512/);
+  assert.throws(() => a2ui.chatProgress({ schemaVersion: 2, key: "k", inReplyTo: "m", agent: "a", at, message: "two\nlines" }), /control/);
+  for (const bad of ["Model_Refused", "model refused", "-x", "a".repeat(65)]) {
+    assert.throws(() => a2ui.chatProgress({ schemaVersion: 2, key: "k", inReplyTo: "m", agent: "a", at, state: "rejected", code: bad }), /code/);
+  }
+  assert.equal(a2ui.chatProgress({ schemaVersion: 2, key: "k", inReplyTo: "m", agent: "a", at, message: "x".repeat(512), code: "a".repeat(64) }).code, "a".repeat(64));
+  // the hint: ChatProgress version 2 needs level 4
+  assert.equal(a2ui.A2UI_RECORDS_VERSION, "4");
+  assert.equal(a2ui.level("ChatProgress", 2), 4);
+  assert.equal(a2ui.versionOf("ChatProgress", [{ "a2ui.records": "3" }]), 1, "a reader at 3 would refuse rejected");
+  assert.equal(a2ui.versionOf(a2ui.A2UI_NAMESPACE + "ChatProgress", [{ "a2ui.records": "4" }]), 2);
+  assert.equal(a2ui.versionOf("ChatProgress", []), 2);
+  assert.equal(a2ui.versionOf("ChatMessage", [{ "a2ui.records": "3" }]), 3);
+  assert.equal(a2ui.versionOf("ChatMessage", [{ "a2ui.records": "4" }, {}]), 1);
+  assert.equal(a2ui.versionOf("SharedFile", [{ "a2ui.records": "4" }]), 2);
+  assert.equal(a2ui.versionOf("WorkingOn", [{ "a2ui.records": "4" }]), 1);
 });
 
 test("a record that breaks a bound is refused (SR-3)", () => {
@@ -97,7 +129,7 @@ test("a writer writes version 2 only when every reader advertises the hint (FR-1
   assert.equal(a2ui.versionFor([{ "a2ui.records": "two" }]), 1);
   assert.equal(a2ui.versionFor([]), 2, "no reader but the writer");
   // by level: the lowest any reader advertises, never above the type's newest
-  assert.equal(a2ui.A2UI_RECORDS_VERSION, "3");
+  assert.equal(a2ui.A2UI_RECORDS_VERSION, "4");
   assert.equal(a2ui.versionAt([{ "a2ui.records": "3" }], a2ui.latest("ChatMessage")), 3);
   assert.equal(a2ui.versionAt([{ "a2ui.records": "3" }, { "a2ui.records": "2" }], a2ui.latest(a2ui.A2UI_NAMESPACE + "ChatMessage")), 2);
   assert.equal(a2ui.versionAt([{ "a2ui.records": "3" }], a2ui.latest("SharedFile")), 2);
@@ -156,4 +188,79 @@ test("the builders hold a component to A2UI 1.0 as Java's do", () => {
   assert.deepEqual(a2ui.chat("chat", "a", "main", { suggestions: { "@path": "/followups" } }).suggestions, { "@path": "/followups" });
   assert.throws(() => a2ui.chat("chat", "a", "main", { suggestions: { path: "/followups" } }), /Chat\.suggestions binds/);
   assert.throws(() => a2ui.chat("chat", "a", "main", { suggestions: { "@path": "/followups", extra: 1 } }), /list of strings or one binding/);
+});
+
+test("the work builders shape Stepper, Board, Calendar and RichEditor with their @catalogId", () => {
+  const steps = [a2ui.step("policy", "Policy", [a2ui.fieldSpec("policyNumber", "text", { required: true }), a2ui.fieldSpec("peril", "select", { options: ["Water", "Fire"] })]),
+    a2ui.step("water", "Water", [a2ui.fieldSpec("waterSource")], { visibleWhen: { field: "peril", eq: "Water" } })];
+  assert.deepEqual(a2ui.stepper("wizard", steps, "create_record", { title: "New claim", values: "/draft" }), {
+    id: "wizard", component: "Stepper", "@catalogId": "agentspaces-work", steps, submitAction: "create_record", title: "New claim", values: "/draft" });
+  const move = a2ui.event("move_claim", { id: { "@path": "id" }, toLane: { "@path": "toLane" } });
+  const lanes = [a2ui.lane("Intake"), a2ui.lane("Inspecting", "Inspecting", 12)];
+  assert.deepEqual(a2ui.board("claims", "/rows", "status", lanes, { titleField: "insuredName", moveAction: move, filterBy: ["perilType"] }), {
+    id: "claims", component: "Board", "@catalogId": "agentspaces-work", rows: "/rows", laneField: "status",
+    lanes: [{ value: "Intake" }, { value: "Inspecting", label: "Inspecting", wip: 12 }], filterBy: ["perilType"], moveAction: move, titleField: "insuredName" });
+  assert.equal(a2ui.calendar("cal", "/rows", "inspectionDate", "insuredName", { view: "week" }).view, "week");
+  assert.deepEqual(a2ui.richEditor("notes", "/record/0/notes", "Notes", { rows: 8 }), {
+    id: "notes", component: "RichEditor", "@catalogId": "agentspaces-work", value: "/record/0/notes", label: "Notes", rows: 8 });
+  assert.throws(() => a2ui.calendar("cal", "/rows", "d", "t", { view: "year" }), /Calendar\.view takes month, week, day, agenda, not year/);
+  assert.throws(() => a2ui.board("b", "/rows", "status", []), /1 to 12 lanes/);
+  assert.throws(() => a2ui.board("b", "/rows", "status", [{ value: "A", wip: 0 }]), /wip limit/);
+  assert.throws(() => a2ui.stepper("s", [{ id: "a", title: "A", next: "b" }], "go"), /a step has no key next/);
+  assert.throws(() => a2ui.richEditor("n", "/x", "Notes", { rows: 41 }), /RichEditor\.rows is at most 40/);
+  assert.throws(() => a2ui.fieldSpec("x", "colour" as never), /a field's type is one of/);
+});
+
+test("client functions are functionCalls the renderer runs, and a sequence's steps are plain {call, args} or {event}", () => {
+  assert.deepEqual(a2ui.clientCall("toggleFilter", { field: "perilType", value: { "@path": "x" } }),
+    { functionCall: { "@call": "toggleFilter", args: { field: "perilType", value: { "@path": "x" } } } });
+  assert.deepEqual(a2ui.clientCall("closeOverlay"), { functionCall: { "@call": "closeOverlay" } });
+  const seq = a2ui.sequence(a2ui.callStep("setValue", { path: "/_page/selectedId", value: { "@path": "_key" } }), a2ui.callStep("openPage", { page: "caseDossier" }),
+    a2ui.eventStep("opened", { key: { "@path": "_key" } }));
+  assert.deepEqual(seq, { functionCall: { "@call": "sequence", args: { calls: [
+    { call: "setValue", args: { path: "/_page/selectedId", value: { "@path": "_key" } } }, { call: "openPage", args: { page: "caseDossier" } },
+    { event: { name: "opened", context: { key: { "@path": "_key" } } } }] } } });
+  // a component holding a sequence passes the 1.0 walk, which refuses a bare {call} anywhere else
+  assert.equal(a2ui.dataTable("cases", [{ key: "claimId", title: "Claim" }], "/rows", { activateAction: seq }).component, "DataTable");
+  assert.throws(() => a2ui.clientCall("setValue", { path: "/rows/0", value: 1 }), /setValue writes under \/_page\/ or \/form\/ only/);
+  assert.throws(() => a2ui.clientCall("openOverlay", { surface: "s", as: "popup" }), /a drawer or a modal/);
+  assert.throws(() => a2ui.clientCall("export", { binding: "/rows", format: "xlsx" }), /export saves csv or png/);
+  assert.throws(() => a2ui.clientCall("toggleFilter", { field: "x" }), /needs the argument value/);
+  assert.throws(() => a2ui.clientCall("copy", { value: "x", extra: 1 }), /copy has no argument extra/);
+  assert.throws(() => a2ui.sequence(), /a sequence runs 1 to 16 steps/);
+  assert.throws(() => a2ui.sequence({ "@call": "setValue", args: { path: "/_page/x" } }), /plain \{call, args\} step/);
+  assert.throws(() => a2ui.sequence({ call: "sequence", args: {} }), /a step calls one of/);
+  assert.throws(() => a2ui.sequence(...Array.from({ length: 17 }, () => a2ui.callStep("closeOverlay"))), /1 to 16 steps/);
+  assert.throws(() => a2ui.functionCall("toggleFilter"), /client function/);
+  assert.throws(() => a2ui.functionCall("formatDate"), /renderer runs itself/);
+  assert.deepEqual(a2ui.functionCall("lookup", { id: { "@path": "/id" } }), { functionCall: { "@call": "lookup", args: { id: { "@path": "/id" } } } });
+  assert.throws(() => a2ui.event("go", { x: { path: "/x" } }), /binds with A2UI 1\.0's/);
+});
+
+test("the viz builders take Form v2, the chart marks, table and stat options, and the chrome", () => {
+  const f = a2ui.form("form", "update_record", { schemaRef: "urn:example:schema:x", values: "/record/0", errors: "/errors",
+    sections: [a2ui.formSection(["name", a2ui.fieldSpec("notes", "textarea")], "Details", 2)] });
+  assert.deepEqual(Object.keys(f), ["id", "component", "submitAction", "errors", "schemaRef", "sections", "values"]);
+  assert.throws(() => a2ui.form("form", "go", { sections: [{ fields: ["a"], columns: 4 }] }), /1 to 3 columns/);
+  const v = a2ui.visualize("byPeril", "/rows", "donut", "perilType", "count", { markAction: a2ui.clientCall("toggleFilter", { field: "perilType", value: { "@path": "perilType" } }),
+    filterBy: ["severity"], export: ["png"] });
+  assert.equal(v.mark, "donut");
+  assert.throws(() => a2ui.visualize("v", "/rows", "pie" as never, "x"), /Visualize\.mark takes/);
+  assert.throws(() => a2ui.visualize("v", "/rows", "bar", "x", "y", { export: ["pdf"] }), /Visualize\.export takes csv, png, not pdf/);
+  assert.deepEqual(a2ui.stat("total", "Total exposure", { rows: "/rows", op: "sum", field: "estimatedLoss", filterBy: ["perilType"] }), {
+    id: "total", component: "Stat", label: "Total exposure", field: "estimatedLoss", filterBy: ["perilType"], op: "sum", rows: "/rows" });
+  assert.throws(() => a2ui.stat("s", "S", { rows: "/rows", op: "sum" }), /needs the field/);
+  assert.throws(() => a2ui.dataTable("t", [], "/rows", { filterBy: Array.from({ length: 17 }, (_, i) => `f${i}`) }), /at most 16 filter fields/);
+  assert.deepEqual(a2ui.drawer("edit", "Edit", "editForm", "/_page/editing", { side: "right" }), {
+    id: "edit", component: "Drawer", title: "Edit", child: "editForm", open: "/_page/editing", side: "right" });
+  assert.deepEqual(a2ui.filterBar("filters", [{ field: "perilType", label: "Peril" }], "/rows"), {
+    id: "filters", component: "FilterBar", fields: [{ field: "perilType", label: "Peril" }], rows: "/rows" });
+  assert.deepEqual(a2ui.badge("sev", "High", "danger"), { id: "sev", component: "Badge", text: "High", tone: "danger" });
+  assert.deepEqual(a2ui.progressBar("p", "Done", { "@path": "/done" }, 10), { id: "p", component: "ProgressBar", label: "Done", value: { "@path": "/done" }, max: 10 });
+  assert.equal((a2ui.breadcrumb("trail", [{ label: "Cases", page: "cases" }, { label: "Claim 42" }]).items as unknown[]).length, 2);
+  assert.deepEqual(a2ui.emptyState("none", "No claims", "Nothing yet", "", a2ui.clientCall("openPage", { page: "intake" })), {
+    id: "none", component: "EmptyState", title: "No claims", text: "Nothing yet", actionLabel: "No claims", action: { functionCall: { "@call": "openPage", args: { page: "intake" } } } });
+  assert.deepEqual(a2ui.diffViewer("d", "a", "b", "json", "split"), { id: "d", component: "DiffViewer", before: "a", after: "b", format: "json", mode: "split" });
+  assert.throws(() => a2ui.badge("b", "x", "loud" as never), /Badge\.tone takes/);
+  assert.throws(() => a2ui.drawer("d", "T", "bad-id", "/_page/x"), /not an A2UI 1\.0 identifier/);
 });

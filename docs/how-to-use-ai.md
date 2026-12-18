@@ -135,9 +135,10 @@ const identities = [Identity.generate(), Identity.generate()];  // two Node vote
 const members = identities.map((i) => i.peerId);
 const voters: ServiceHost[] = [];
 for (const [i, identity] of identities.entries()) {
-  const host = new ServiceHost(identity, GROUP, { tickMillis: 50, spaces: ["orders", "receipts"], log: null,
+  // a voter ticks at 250 ms, the Raft heartbeat
+  const host = new ServiceHost(identity, GROUP, { tickMillis: 250, spaces: ["orders", "receipts"], log: null,
     listeners: [{ scheme: "tcp", bind: "127.0.0.1:0" }], seeds: i === 0 ? [] : [seedOf(voters[0])] });
-  const log = new OrderedLogHost(host.peer, "orders", members, { residency: "service", tickMillis: 50 });
+  const log = new OrderedLogHost(host.peer, "orders", members, { residency: "service", tickMillis: 250 });
   await log.ready();
   host.addDuty(log);                                               // the voter ticks with its host
   await host.start();

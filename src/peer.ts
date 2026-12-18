@@ -50,6 +50,9 @@ import { RedialTable } from "./redial.js";
 import { AuditedSets, TrackedMap } from "./audited.js";
 import type { Holding } from "./audited.js";
 import { BUDGET_CEILING, LATE_COPY_MILLIS, TrieAudit } from "./audit.js";
+import { CATCHING_ALL, CATCHING_HINT, CAUGHT_UP_DEFAULTS, CatchUpRule, FALLBACK_HINT, KEEPER_HINT, NEVER,
+  ReplicaCatchUp, STANDING_HINT, catchingValue, fallbackValue, standingOf } from "./catchup.js";
+import type { CaughtUpSettings, CoverKind } from "./catchup.js";
 import type { AuditSignals, TreeNode } from "./audit.js";
 import * as horizon from "./horizon.js";
 import { entryIdOf, hasControl } from "./trie.js";
@@ -202,10 +205,12 @@ export const EMPTY_DIGEST_HASH: Uint8Array =
 /**
  * A host's replication settings (srad/replication-by-entry.md §7.2), each absent for the default: `audit` (true,
  * Java's `agentspaces.gossip.audit`), `auditBudget` in bytes (1 MiB, `audit-budget`), `auditSessions` per asker (4,
- * `audit-sessions`) and `horizon` (`per-entry`, `agentspaces.space.horizon`).
+ * `audit-sessions`) and `horizon` (`per-entry`, `agentspaces.space.horizon`), and `caughtUpStanding` (true,
+ * `agentspaces.space.caught-up.standing`: advertise `space.standing` and `space.catching`).
  */
 export type ReplicationOptions = {
   audit?: boolean; auditBudget?: number; auditSessions?: number; horizon?: "per-entry" | "legacy";
+  caughtUpStanding?: boolean;
 };
 
 /**
@@ -504,6 +509,11 @@ export class Peer {
   /** DIGESTs answered with a PULL_RESP, and PING_REQs relayed. */
   pullsAnswered = 0;
   pingsRelayed = 0;
+  /**
+   * Equal budgeted pulls answered with no delta and a remainder of 0 (srad/replica-caught-up.md §22.2, Java's
+   * `equalPullAnswers`); not counted in {@link pullsAnswered}, since such an answer carries no state.
+   */
+  equalPullAnswers = 0;
   /** How many rumor keys stay remembered for duplicate suppression: a cache size, not a cap on anything. */
   rumorMemory = 65_536;
   private readonly rumorsSeen = new Set<string>();
@@ -1134,7 +1144,8 @@ export class Peer {
    * SPEC §7.5 under the warrants, as Java's ReplicatedSpace.admitsState: the actor of the transition an inbound state
    * carries must be admitted. A new entry needs its issuer admitted to write; a completion of a held entry needs the
    * claim holder admitted to take that entry; a renewal (a newer lease stamp) needs the issuer admitted to write
-   * again; a state already known and a withdrawal pass. A refusal that may be late evidence is acknowledged in the
+   * again; a state already known and a withdrawal pass. Each act is judged at its own time (D65): the record's
+   * `issued` stamp, the claim's `stamp`, the renewal's lease stamp. A refusal that may be late evidence is acknowledged in the
    * digest until the warrants move; a forged book or grant is dropped unacknowledged (Java strikes its writer).
    */
   private admitsWarranted(dto: Dict, record: Dict): boolean {
@@ -1143,6 +1154,8 @@ export class Peer {
     let actor = String(record["issuer"]);
     let scope: warrants.Scope = "WRITE";
     let judged: Dict = dto;
+    // D65: the act's own time, a new entry's write stamp; a completion's and a renewal's below
+    let actMillis = wire.decodedPhysical(record["issued"]) ?? 0;
     const local = this.states.get(entryId);
     if (local !== undefined) {
       if (dto["completed"] && !local["completed"]) {
@@ -1153,8 +1166,12 @@ export class Peer {
         actor = String(claim["holder"]);
         scope = "TAKE";
         judged = local; // the entry the holder took, as this replica holds it
+        actMillis = wire.decodedPhysical(claim["stamp"]) ?? 0;
       } else if (dto["completed"] || wire.compareHlc(dto["leaseStamp"], local["leaseStamp"]) <= 0) {
         return true; // already-known state, or a withdrawal: no privilege
+      } else {
+        // Otherwise a renewal: the issuer must still be admitted to write, at the renewal's stamp.
+        actMillis = wire.decodedPhysical(dto["leaseStamp"]) ?? 0;
       }
     }
     const now = this.now();
@@ -1164,7 +1181,7 @@ export class Peer {
         `the space ${String(record["spaceId"])} is not one this replica joined`);
       return false; // judged once its space is joined and anti-entropy offers it again
     }
-    const facts = this.factsOf(judged);
+    const facts = { ...this.factsOf(judged), actMillis };
     if (bound.admitsEntry(actor, scope, space, facts, now)) {
       return true;
     }
@@ -2450,6 +2467,17 @@ export class Peer {
     if (this.horizonOn) {
       hints[HORIZON_HINT] = HORIZON_LEVEL; // every renewal here keeps §7.2's rule (RE-H-02, RE-H-04)
     }
+    if (this.caughtUpStanding) {
+      // the catch-up standing (SPEC §7.3, srad/replica-caught-up.md §3.5): "*" until first judged
+      hints[STANDING_HINT] = "1";
+      const catching = this.advertisedCatching === undefined ? CATCHING_ALL : this.advertisedCatching;
+      if (catching !== null) {
+        hints[CATCHING_HINT] = catching;
+      }
+      if (this.advertisedFallback !== null) {
+        hints[FALLBACK_HINT] = this.advertisedFallback; // the listed spaces caught up only by the fallback (§22.1)
+      }
+    }
     const ad = wire.peerAdvertisement(this.group, this.identity, instantIso(now - (now % 1000)),
       "PT10M", hints);
     ad["endpoints"] = this.endpoints.map((e) => ({ ...e }));
@@ -2557,7 +2585,8 @@ export class Peer {
 
   /** Layer 4 (SPEC §6, §8): the members heard from (peer id to its advertisement, `{}` when only heard). */
   readonly members: Map<string, Dict> = new TrackedMap<string, Dict>()
-    .track(() => {
+    .track((member, _before, after) => {
+      this.catchUpViewChanged(member, after); // the caught-up rule's view (srad/replica-caught-up.md §2.5)
       this.hinted.at = Number.NaN; // a member that comes or goes is judged afresh by the horizon
       this.wakeCollector();
       for (const listener of this.membersListeners) {
@@ -3256,7 +3285,10 @@ export class Peer {
         throw new SpaceAdmissionError(refused, space, this.identity.agent(warrants.PEER_ASKS));
       }
     }
-    this.joinedSpaces.add(space);
+    if (!this.joinedSpaces.has(space)) {
+      this.joinedSpaces.add(space);
+      this.standingMoved(); // a space joined with no caught-up state yet counts as catching up in space.catching
+    }
   }
 
   /**
@@ -3333,11 +3365,14 @@ export class Peer {
     const loop = this.loop;
     if (!this.collector) {
       this.collector = true;
+      // The first run comes at once, whatever `wallMillis` says: it makes each joined space's horizon mode
+      // (judgeHorizons), whose rounds nextCollection then schedules. Held back to the first lapse, the modes were born
+      // at the loop's backstop sweep, which counted their rounds as work no wake announced (EL-Q-REL-03).
       loop.add(COLLECT_TASK, (nowMono) => {
         this.collectTombstones();
         const next = this.nextCollection();
         return next === null ? null : nowMono + Math.max(0, next - this.now());
-      }, null);
+      }, loop.now());
     }
     const at = loop.now() + Math.max(0, wallMillis - this.now());
     const current = loop.dueOf(COLLECT_TASK);
@@ -3656,12 +3691,6 @@ export class Peer {
         if (current && Number(current["expiresAtMillis"]) > now) {
           continue;
         }
-        if (this.warrants !== null && !this.warrants.admitsEntry(holder, "TAKE", space, this.factsOf(dto))) {
-          continue; // AZ-E-01: an entry this agent may not take is no candidate
-        }
-        if (this.warrants !== null && !this.readsEntry(holder, space, dto)) {
-          continue; // D29h: nor is one it may not read
-        }
         // A template narrows the candidates; a bid function prices the claim (AUCTION).
         const read = applicationValue(this.payloadOf(dto));
         if (read === null) {
@@ -3670,6 +3699,14 @@ export class Peer {
         const payload = read.value;
         if (matches !== null && !matches(payload ?? {}, (record["tags"] as Dict) ?? {})) {
           continue;
+        }
+        // Judged after the template matched, as the Python and Java takes judge it, so only an entry the take
+        // asked for counts as a refusal (a warranted feed logged one for every other file in the space, 2026-12-12)
+        if (this.warrants !== null && !this.warrants.admitsEntry(holder, "TAKE", space, this.factsOf(dto))) {
+          continue; // AZ-E-01: an entry this agent may not take is no candidate
+        }
+        if (this.warrants !== null && !this.readsEntry(holder, space, dto)) {
+          continue; // D29h: nor is one it may not read
         }
         const price = typeof bid === "function" ? bid(payload ?? {}) : bid;
         const epoch = current ? Number(current["epoch"]) + 1 : 1;
@@ -3970,8 +4007,12 @@ export class Peer {
     });
     channel.onClose(() => this.onChannelClosed(channel));
     this.loop.add(SEED_LINK_TASK, (now) => this.judgeSeedLink(now), this.seedHeardAt + LINK_QUIET_MILLIS);
-    this.loop.add(SELF_AD_TASK, (now) => this.reLeaseSelfAd(now), this.linkSince + SELF_AD_REFRESH_MILLIS);
+    this.selfAdDue = this.linkSince + SELF_AD_REFRESH_MILLIS;
+    this.loop.add(SELF_AD_TASK, (now) => this.reLeaseSelfAd(now), this.selfAdDue);
   }
+
+  /** When {@link SELF_AD_TASK} next re-issues the self-advertisement (monotonic). */
+  private selfAdDue = 0;
 
   /** Self-advertisements re-issued by {@link SELF_AD_TASK}. */
   selfAdRefreshes = 0;
@@ -3981,9 +4022,13 @@ export class Peer {
     if (this.channel === null || !this.running) {
       return null; // the next dial arms it again
     }
+    if (now < this.selfAdDue) {
+      return this.selfAdDue; // a run before the refresh (the loop's backstop sweep) does nothing (DW-1)
+    }
     this.selfAdRefreshes += 1;
     this.introduce();
-    return now + SELF_AD_REFRESH_MILLIS;
+    this.selfAdDue = now + SELF_AD_REFRESH_MILLIS;
+    return this.selfAdDue;
   }
 
   /** When a frame was last read off the dialed channel, and when this peer asked a silent one (monotonic; null: not asked). */
@@ -4395,6 +4440,7 @@ export class Peer {
       // A fetch's answer leaves a budgeted text pull to the same member waiting for its own answer.
       const awaited = fetchStream === null && this.budgetedPullAnswered(String(sender));
       const received = new Set<string>();
+      const undecodable = new Set<string>(); // E3: a space whose delta was dropped is no evidence
       for (const [stream, deltaBytes] of Object.entries(deltas)) {
         if (revocation.STREAMS.includes(stream) && deltaBytes.length > 0) {
           for (const signed of (records.readList(deltaBytes, records.SIGNED_REVOCATION) ?? [])) {
@@ -4420,6 +4466,7 @@ export class Peer {
         }
         const sync = this.decodeDelta(deltaBytes, records.SYNC_DELTA);
         if (sync === null) {
+          undecodable.add(stream);
           continue; // counted: as in Java, one undecodable state or claim drops the whole sync delta
         }
         // Claims before states: a completion authenticates against the holder's
@@ -4442,6 +4489,9 @@ export class Peer {
             }
           }
         }
+      }
+      if (fetchStream === null) {
+        this.noteCatchUpPull(String(sender), decoded, undecodable); // E3, after the answer folded
       }
       this.pullRespSettled(String(sender), decoded, fetchStream, received, awaited);
     } else {
@@ -5644,7 +5694,9 @@ export class Peer {
         });
         return;
       }
-      if (space === null || !this.warrants.admitsEntry(holder, "TAKE", space, this.factsOf(judged ?? undefined))) {
+      // D65: judged at the claim's own stamp, so a claim made while its holder held the role still merges late
+      const facts = { ...this.factsOf(judged ?? undefined), actMillis: wire.decodedPhysical(claim["stamp"]) ?? 0 };
+      if (space === null || !this.warrants.admitsEntry(holder, "TAKE", space, facts)) {
         if (space !== null) {
           const line = `c:${entryId}=${serving.claimHash(claim)}`;
           this.acknowledgeAdmission(line, () => {
@@ -5832,7 +5884,8 @@ export class Peer {
    * (rule two of SPEC §7.4). While the entry is present here, a live displaced holder's authentic completion makes
    * this peer's take acknowledge it instead of doing the work again; when this peer already completed it with its
    * own work, both did the work, and it is counted once as a duplicate. A revoked holder's completion is no evidence,
-   * nor is one at an epoch the ordered log decided.
+   * nor is an unadmitted one (the warrants refuse the holder's take of the entry at its claim's stamp), nor one at an
+   * epoch the ordered log decided.
    */
   private noteOutbidCompletion(entryId: string, proof: Dict, received: Dict): void {
     if (!received["completed"]) {
@@ -5866,9 +5919,15 @@ export class Peer {
       return;
     }
     const record = (received["record"] as Dict | null | undefined) ?? (state["record"] as Dict | undefined);
-    if (record === undefined || record === null || record["spaceId"] !== (state["record"] as Dict)["spaceId"]
-        || this.holderRevoked(proof)
-        || !this.verifyState(received["record"] == null ? { ...received, record } : received, record, proof)) {
+    if (record === undefined || record === null) {
+      return;
+    }
+    const judged = received["record"] == null ? { ...received, record } : received; // PD-L-02: over the held record
+    // In Java's order: the revocation view, the warrants (SPEC §7.5a: a TAKE by the displaced holder on this entry,
+    // judged at its claim's own stamp, D65), the space id, then the state's signatures.
+    if (this.holderRevoked(proof) || !this.admitsDisplacedCompletion(displaced, record, judged)
+        || record["spaceId"] !== (state["record"] as Dict)["spaceId"]
+        || !this.verifyState(judged, record, proof)) {
       return;
     }
     if (duplicate) {
@@ -5878,6 +5937,20 @@ export class Peer {
       this.outbidCompletions.set(entryId, heldEpoch);
       capLines(this.outbidCompletions);
     }
+  }
+
+  /**
+   * Whether the warrants admit a displaced holder's completion as evidence (SPEC §7.4 rule two under §7.5a, as Java's
+   * ReplicatedSpace.noteOutbidCompletion): a TAKE by the holder on the entry, at the displaced claim's own stamp (D65).
+   * A legacy group judges nothing here; a refusal is counted by the judge.
+   */
+  private admitsDisplacedCompletion(displaced: Dict, record: Dict, dto: Dict): boolean {
+    if (this.warrants === null) {
+      return true;
+    }
+    const space = this.spaceNameOfId(record["spaceId"]);
+    const facts = { ...this.factsOf(dto), actMillis: wire.decodedPhysical(displaced["stamp"]) ?? 0 };
+    return space !== null && this.warrants.admitsEntry(String(displaced["holder"]), "TAKE", space, facts);
   }
 
   /** A state showing the entry present while one of this peer's completions of it waits to be offered: due again. */
@@ -6100,6 +6173,9 @@ export class Peer {
     serves: (stream, member) => this.fullTo(stream, member),
     collects: (stream, member) => this.warrants !== null && this.servingTo(stream, member) === "COLLECT",
     withheld: (member, stream) => this.withhold("audit", member, stream),
+    // E4 (srad/replica-caught-up.md §4): a settled descent covers a replica that catches up
+    catchingUp: (stream) => this.catchUps.get(stream)?.catching === true,
+    covered: (member, stream) => this.noteCatchUpEvidence(member, stream, "AUDITED"),
   });
   private readonly audited: AuditedSets = new AuditedSets({
     holding: (id, now) => this.holdingOf(id, now),
@@ -6210,6 +6286,12 @@ export class Peer {
     }
     if (options.horizon !== undefined) {
       this.horizon = options.horizon;
+    }
+    if (options.caughtUpStanding !== undefined) {
+      if (typeof options.caughtUpStanding !== "boolean") {
+        throw new TypeError(`caughtUpStanding is true or false, not ${JSON.stringify(options.caughtUpStanding)}`);
+      }
+      this.caughtUpStanding = options.caughtUpStanding;
     }
   }
 
@@ -6437,6 +6519,7 @@ export class Peer {
   private digestTo(partner: string): void {
     this.quietSince = this.now();
     this.continuations.delete(partner);
+    this.catchUpAsked.delete(partner); // E3's asked streams belong to one round
     const form = this.formToward(partner);
     const before = this.lastForm.get(partner);
     if (before !== undefined && before !== form) {
@@ -6528,11 +6611,13 @@ export class Peer {
       const digests = this.textDigestsFor(from, want);
       this.countWithheld("want", from, want, digests);
       if (Object.keys(digests).length > 0) {
+        this.noteCatchUpAsked(from, want, Object.keys(digests)); // E2 for each stream; E3 may follow
         this.send("DIGEST", this.textPull(from, digests), from);
       }
     }
     const tree = digest["tree"] as { [stream: string]: Dict[] } | undefined;
     if (tree !== undefined && Object.keys(tree).length > 0) {
+      this.noteCatchUpRoots(from, tree); // E2: a root names a stream the partner holds
       const budget = digest["budget"] === undefined ? null : Number(digest["budget"]);
       const fallback = this.trieAudit.onTree(from, tree as unknown as { [stream: string]: TreeNode[] }, budget,
         textRound);
@@ -6541,6 +6626,7 @@ export class Peer {
         const digests = this.textDigestsFor(from, fallback);
         if (Object.keys(digests).length > 0) {
           this.expectPull(from);
+          this.noteCatchUpAsked(from, [], Object.keys(digests));
           this.send("DIGEST", this.textPull(from, digests), from);
         }
       }
@@ -6586,7 +6672,9 @@ export class Peer {
         continue;
       }
       const audited = trie && stream.startsWith("space:");
-      if (!this.sameStream(stream, audited, hash)) {
+      const same = this.sameStream(stream, audited, hash);
+      this.noteCatchUpEvidence(from, stream, same ? "MATCHED" : null); // E2, and E1 when equal
+      if (!same) {
         (audited ? differs : want).push(stream);
       } else if (audited) {
         equal.push(stream);
@@ -6610,6 +6698,9 @@ export class Peer {
    * order a Java member registers them (the revocations before the spaces whose records they judge), each space's
    * states in the annex's order, the first item always carried, and `remainder` counting per stream what was held and
    * left out. A budgeted fetch is always answered, even with nothing held, so the asker learns at once to ask another.
+   * A budgeted text pull of a stream held here whose asker lacks nothing of it is answered too, with no delta and a
+   * remainder of 0 (srad/replica-caught-up.md §22.2, as Java's `GossipBus.answerPull`): the asker learns it holds every
+   * state this peer holds there, the E3 cover of SPEC §7.3. An unbudgeted pull still draws nothing.
    */
   private answerPull(from: string, digest: Dict): void {
     const asked = digest["budget"] === undefined ? null : Number(digest["budget"]);
@@ -6665,11 +6756,21 @@ export class Peer {
         this.trieAudit.fetchAnswered();
       }
     }
-    if (Object.keys(deltas).length === 0 && !(Object.keys(ids).length > 0 && asked !== null)) {
+    const fetched = Object.keys(ids).length > 0;
+    // a budgeted pull that named a stream held here: remainder holds it, 0 when the asker lacks nothing of it (§22.2)
+    const pulledHeld = asked !== null && Object.keys(texts).length > 0 && Object.keys(remainder!).length > 0;
+    if (Object.keys(deltas).length === 0 && !(fetched && asked !== null) && !pulledHeld) {
       return;
     }
     if (Object.keys(deltas).length === 0 && remainder !== null && Object.keys(remainder).length === 0 && withheldHere > 0) {
       return; // D29: a fetch of nothing but withheld streams draws no answer at all
+    }
+    if (Object.keys(deltas).length === 0 && !fetched) {
+      // the equal pull's answer carries no state: counted apart, as Java's (IDLE-WORK item 8)
+      this.equalPullAnswers += 1;
+      this.pacing.pullRespSent += 1;
+      this.sendAddressed("PULL_RESP", wire.pullRespBody(deltas, remainder), from);
+      return;
     }
     this.pullsAnswered += 1;
     this.pacing.pullRespSent += 1;
@@ -6901,6 +7002,9 @@ export class Peer {
     // D29: a stream not served FULL to the pinger is left out of the comparison and of the answer, and the root is
     // taken over the streams served to it; its hash, which no honest member sends, is counted as `probe`
     const toward = this.warrants === null ? null : from;
+    if (hashes !== undefined && this.catchingUp()) {
+      this.noteCatchUpProbe(from, hashes, trie); // E5, before the comparison below stops at its first mismatch
+    }
     let mismatch = false;
     if (hashes !== undefined) {
       for (const [stream, hash] of Object.entries(hashes)) {
@@ -7214,6 +7318,321 @@ export class Peer {
   private signedStateOf(entryId: string, dto: Dict): Dict {
     return this.joinedStates.has(dto) ? (this.signedStates.get(entryId) ?? dto) : dto;
   }
+
+  // ---- the caught-up signal (SPEC §7.3, srad/replica-caught-up.md §2.5, §4)
+
+  /** The caught-up state of each space opened through a {@link Space}, by stream (`space:<name>`). */
+  private readonly catchUps = new Map<string, ReplicaCatchUp>();
+  /** E3: per partner, the space streams this peer sent its text digest for after the partner named them, this round. */
+  private readonly catchUpAsked = new Map<string, Set<string>>();
+  /** The caught-up rule's bounds for spaces opened from now on (Java's `CaughtUpSettings`); SPEC §7.3's defaults. */
+  caughtUp: CaughtUpSettings = CAUGHT_UP_DEFAULTS;
+
+  /**
+   * A space's caught-up state, made when the space is first opened: `CATCHING_UP`, its view the members held now, its
+   * deadlines on this peer's loop. A {@link Space} reads it; every Space over the same name shares it.
+   */
+  replicaCatchUp(space: string): ReplicaCatchUp {
+    const stream = `space:${space}`;
+    let catchUp = this.catchUps.get(stream);
+    if (catchUp === undefined) {
+      const now = this.monotonic();
+      catchUp = new ReplicaCatchUp(space, CatchUpRule.replicated(this.caughtUp, now),
+        (mono) => this.now() - (this.monotonic() - mono), (line) => this.onReplicationLog?.(line));
+      this.catchUps.set(stream, catchUp);
+      for (const [member, ad] of this.members) {
+        if (member !== this.identity.peerId) {
+          catchUp.standing(member, standingOf(hintsOf(ad), space), now); // before the admission (step 2)
+          catchUp.admit(member, keeperOf(ad), now);
+        }
+      }
+      catchUp.onReplicaState(() => this.standingMoved()); // a turn or a re-arm moves this peer's space.catching
+      this.armCatchUp();
+      this.standingMoved();
+    }
+    return catchUp;
+  }
+
+  // ---- the catch-up standing hints (SPEC §7.3, *Standing*; srad/replica-caught-up.md §3.5, step 2)
+
+  /**
+   * Whether this peer advertises its catch-up standing (on by default; Java's `agentspaces.space.caught-up.standing`):
+   * `space.standing=1`, and `space.catching` naming the spaces it still has catching up. Off, it advertises neither.
+   * Set it before connecting, or call {@link introduce} again.
+   */
+  caughtUpStanding = true;
+  /** The `space.catching` value the self-advertisement carries: undefined until first judged (it reads "*"). */
+  private advertisedCatching: string | null | undefined = undefined;
+  /** The `space.fallback` value beside it: the listed spaces caught up only by the fallback (§22.1); null for none. */
+  private advertisedFallback: string | null = null;
+  /** When `space.catching` last changed, on the monotonic clock. */
+  private standingChangedAt: number | null = null;
+  /** How many times `space.catching` changed. */
+  standingChanges = 0;
+
+  /**
+   * A space opened, turned, re-armed or was joined: when `space.catching` would change, the standing task judges it
+   * on the loop's next turn. A value that stays touches no loop, so a peer that only joins spaces (every one of them
+   * unjudged, so `*`) runs nothing and never makes its loop before a test installs its timers.
+   */
+  private standingMoved(): void {
+    if (!this.caughtUpStanding) {
+      return;
+    }
+    if (this.dueLoop !== null && this.loop.has(STANDING_TASK)) {
+      this.loop.wake(STANDING_TASK);
+    } else if (!this.standingAdvertised(this.standingValue())) {
+      this.loop.add(STANDING_TASK, (nowMono) => this.judgeStanding(nowMono));
+    }
+  }
+
+  /** The `space.catching` value the self-advertisement carries now: "*" until first judged. */
+  private advertisedStanding(): string | null {
+    return this.advertisedCatching === undefined ? CATCHING_ALL : this.advertisedCatching;
+  }
+
+  /** Whether the self-advertisement already carries these `space.catching` and `space.fallback` values. */
+  private standingAdvertised(value: { catching: string | null; fallback: string | null }): boolean {
+    return value.catching === this.advertisedStanding() && value.fallback === this.advertisedFallback;
+  }
+
+  /**
+   * The `space.catching` and `space.fallback` values as of now. A space joined here with no caught-up state of its own
+   * counts as catching up, so the hint only ever overstates. A space caught up only by the fallback stays listed and is
+   * named in `space.fallback` (§22.1).
+   */
+  private standingValue(): { catching: string | null; fallback: string | null } {
+    const judged = new Set<string>();
+    const catching: string[] = [];
+    const fellBack: string[] = [];
+    for (const catchUp of this.catchUps.values()) {
+      judged.add(catchUp.space);
+      if (catchUp.catching || catchUp.caughtUpByFallback) {
+        catching.push(catchUp.space);
+      }
+      if (catchUp.caughtUpByFallback) {
+        fellBack.push(catchUp.space);
+      }
+    }
+    const unjudged = [...this.joinedSpaces].filter((space) => !judged.has(space));
+    const open = [...judged, ...unjudged];
+    return { catching: catchingValue(open, [...catching, ...unjudged]), fallback: fallbackValue(open, fellBack) };
+  }
+
+  /**
+   * Judges `space.catching` again, at most once per {@link STANDING_INTERVAL_MILLIS}: the first change after a quiet
+   * second goes at once (this peer introduces itself again while linked), and later ones wait for the second's end, so
+   * a batch of turns makes one change. Returns when a held change may go, or null (the task then leaves the loop).
+   */
+  private judgeStanding(nowMono: number): number | null {
+    const value = this.standingValue();
+    if (this.standingAdvertised(value)) {
+      this.loop.remove(STANDING_TASK);
+      return null;
+    }
+    if (this.standingChangedAt !== null && nowMono - this.standingChangedAt < STANDING_INTERVAL_MILLIS) {
+      return this.standingChangedAt + STANDING_INTERVAL_MILLIS;
+    }
+    this.advertisedCatching = value.catching;
+    this.advertisedFallback = value.fallback;
+    this.standingChangedAt = nowMono;
+    this.standingChanges += 1;
+    if (this.connected()) {
+      this.introduce();
+    }
+    this.loop.remove(STANDING_TASK);
+    return null;
+  }
+
+  /** Whether any space opened here still catches up: the evidence hooks ask nothing else of a caught-up peer. */
+  catchingUp(): boolean {
+    for (const catchUp of this.catchUps.values()) {
+      if (catchUp.catching) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * One piece of evidence for a space's rule: `how` null for E2 or E5 (the member named the stream), else the kind of
+   * its cover. Asks nothing of a space that is caught up or not opened here. A member the view holds that the rule has
+   * not seen yet is admitted first, as Java's `CatchUp.sync`.
+   */
+  noteCatchUpEvidence(from: string, stream: string, how: CoverKind | null): void {
+    const catchUp = this.catchUps.get(stream);
+    if (catchUp === undefined || !catchUp.catching || from === this.identity.peerId) {
+      return;
+    }
+    const now = this.monotonic();
+    if (!catchUp.inView(from)) {
+      const ad = this.members.get(from);
+      if (ad !== undefined) {
+        catchUp.admit(from, keeperOf(ad), now);
+      }
+    }
+    if (how === null) {
+      catchUp.held(from, now);
+    } else {
+      catchUp.covered(from, how, now);
+    }
+    this.armCatchUp();
+  }
+
+  /** A member entered, changed or left the view: each rule's view follows, its keeper flag from the card. */
+  private catchUpViewChanged(member: string, after: Dict | undefined): void {
+    if (this.catchUps === undefined || this.catchUps.size === 0 || member === this.identity.peerId) {
+      return;
+    }
+    const now = this.monotonic();
+    for (const catchUp of this.catchUps.values()) {
+      if (after === undefined) {
+        catchUp.leave(member, now);
+        continue;
+      }
+      // step 2: the card's standing first, so neither the admission nor a cover counts a catching member
+      catchUp.standing(member, standingOf(hintsOf(after), catchUp.space), now);
+      if (catchUp.inView(member)) {
+        catchUp.keeper(member, keeperOf(after), now);
+      } else {
+        catchUp.admit(member, keeperOf(after), now);
+      }
+    }
+    this.armCatchUp();
+  }
+
+  /**
+   * E2 and the start of E3: the partner named `named` (a want) and this peer sent its text digests of `asked`; an
+   * answer that leaves one of those out had nothing this replica lacked (Java's `pullAsked`).
+   */
+  private noteCatchUpAsked(from: string, named: string[], asked: string[]): void {
+    if (!this.catchingUp()) {
+      return;
+    }
+    for (const stream of named) {
+      this.noteCatchUpEvidence(from, stream, null);
+    }
+    const streams = asked.filter((stream) => this.catchUps.get(stream)?.catching === true);
+    if (streams.length === 0) {
+      return;
+    }
+    const held = this.catchUpAsked.get(from) ?? new Set<string>();
+    this.catchUpAsked.delete(from);
+    this.catchUpAsked.set(from, held);
+    for (const stream of streams) {
+      held.add(stream);
+    }
+    while (this.catchUpAsked.size > 64) {
+      this.catchUpAsked.delete(this.catchUpAsked.keys().next().value!);
+    }
+  }
+
+  /** E2: each stream an audit body roots names is one the partner holds. */
+  private noteCatchUpRoots(from: string, tree: { [stream: string]: unknown }): void {
+    if (!this.catchingUp()) {
+      return;
+    }
+    for (const [stream, nodes] of Object.entries(tree)) {
+      if (Array.isArray(nodes) && nodes.some((n) => isDict(n) && n["count"] === undefined
+          && n["path"] instanceof Uint8Array && n["path"].length === 0)) {
+        this.noteCatchUpEvidence(from, stream, null);
+      }
+    }
+  }
+
+  /**
+   * E3: a PULL_RESP that answers no fetch. Each space stream it names is held by the partner, and covers this replica
+   * when its remainder is absent or 0; a stream this peer asked by its text digest that the answer leaves out covers
+   * it too, since the partner held nothing it lacked. A stream whose delta did not decode was dropped whole, so it is
+   * no evidence at all, as in Python and Ruby (found by the live mixed case, srad/replica-caught-up.md §21).
+   */
+  private noteCatchUpPull(from: string, resp: Dict, undecodable: ReadonlySet<string> = new Set()): void {
+    const asked = this.catchUpAsked.get(from);
+    this.catchUpAsked.delete(from);
+    if (!this.catchingUp()) {
+      return;
+    }
+    const remainder = isDict(resp["remainder"]) ? resp["remainder"] as Dict : null;
+    const named = new Set([...Object.keys((resp["deltas"] ?? {}) as Dict), ...Object.keys(remainder ?? {})]);
+    for (const stream of named) {
+      if (this.catchUps.has(stream) && !undecodable.has(stream)) {
+        const left = remainder === null ? undefined : remainder[stream];
+        this.noteCatchUpEvidence(from, stream, left === undefined || Number(left) <= 0 ? "PULLED" : null);
+      }
+    }
+    for (const stream of asked ?? []) {
+      if (!named.has(stream)) {
+        this.noteCatchUpEvidence(from, stream, "PULLED");
+      }
+    }
+  }
+
+  /** E5: each space stream a probe's hashes name is held by the prober, and covers this replica when equal. */
+  private noteCatchUpProbe(from: string, hashes: Dict, trie: boolean): void {
+    for (const [stream, hash] of Object.entries(hashes)) {
+      if (!(hash instanceof Uint8Array) || this.catchUps.get(stream)?.catching !== true) {
+        continue;
+      }
+      if (this.warrants !== null && !this.fullTo(stream, from)) {
+        continue; // D29: a stream not served FULL to the prober is out of the comparison
+      }
+      this.noteCatchUpEvidence(from, stream, this.sameStream(stream, trie, hash) ? "PROBED" : null);
+    }
+  }
+
+  /**
+   * Keeps the catch-up task on this peer's loop due at the earliest deadline of any rule (the lone bound, the ceiling),
+   * and off the loop while no rule has one, so the loop's backstop sweeps do not run it for a caught-up peer. A re-arm
+   * comes from a member entering the view, which puts it back.
+   */
+  private armCatchUp(): void {
+    let next = NEVER;
+    for (const catchUp of this.catchUps.values()) {
+      next = Math.min(next, catchUp.nextDeadline());
+    }
+    const loop = this.loop;
+    if (next === NEVER) {
+      if (loop.has(CATCH_UP_TASK)) {
+        loop.remove(CATCH_UP_TASK);
+      }
+      return;
+    }
+    if (!loop.has(CATCH_UP_TASK)) {
+      loop.add(CATCH_UP_TASK, (nowMono) => {
+        let due = NEVER;
+        for (const catchUp of [...this.catchUps.values()]) {
+          catchUp.tick(nowMono);
+          due = Math.min(due, catchUp.nextDeadline());
+        }
+        if (due === NEVER) {
+          this.loop.remove(CATCH_UP_TASK); // every rule turned: the task leaves the loop (safe inside its run)
+        }
+        return due === NEVER ? null : due;
+      }, null);
+    }
+    const due = next === NEVER ? null : next;
+    if (loop.dueOf(CATCH_UP_TASK) !== due) {
+      loop.reschedule(CATCH_UP_TASK, due);
+    }
+  }
+}
+
+/** The name of the caught-up rules' deadlines on the peer's loop. */
+export const CATCH_UP_TASK = "catch-up";
+/** The name of the `space.catching` judgement on the peer's loop (step 2 of the caught-up signal). */
+export const STANDING_TASK = "catch-up-standing";
+/** The shortest time between two changes of `space.catching`: every change floods the self-advertisement. */
+export const STANDING_INTERVAL_MILLIS = 1_000;
+
+/** Whether a member's card carries `space.keeper=1`. */
+function keeperOf(ad: Dict): boolean {
+  return ((ad["resourceHints"] as Dict | undefined)?.[KEEPER_HINT]) === "1";
+}
+
+/** A member card's resource hints, or null. */
+function hintsOf(ad: Dict): Dict | null {
+  const hints = ad["resourceHints"];
+  return isDict(hints) ? hints : null;
 }
 
 /** An empty digest for each revocation stream (SPEC §5.6). */

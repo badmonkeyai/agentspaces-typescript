@@ -48,13 +48,29 @@ type Case = { vector: string; record: "book" | "grant"; signer: string; now?: st
 type KindCase = { record: "kind"; permission: string; schemaName: string; verdict: string; names?: string; why: string };
 type ReplaceCase = { record: "replace"; olderSigner: string; olderRoles: string[]; newerSigner: string; newerRoles: string[];
   verdict: string; why: string };
-type AnyCase = Case | KindCase | ReplaceCase;
+/** D65 (2026-12-15): whether a grant counts for an act, judged at the act's own time. */
+type ActCase = { record: "act"; vector: string; signer: string; now: string; act?: string; verdict: string; why: string };
+type AnyCase = Case | KindCase | ReplaceCase | ActCase;
 const recordCases = (): Case[] => (GOLDEN["warrants_cases"] as AnyCase[])
   .filter((c): c is Case => c.record === "book" || c.record === "grant");
 const kindCases = (): KindCase[] => (GOLDEN["warrants_cases"] as AnyCase[])
   .filter((c): c is KindCase => c.record === "kind");
 const replaceCases = (): ReplaceCase[] => (GOLDEN["warrants_cases"] as AnyCase[])
   .filter((c): c is ReplaceCase => c.record === "replace");
+const actCases = (): ActCase[] => (GOLDEN["warrants_cases"] as AnyCase[])
+  .filter((c): c is ActCase => c.record === "act");
+
+test("D65: every act case counts the grant by the act's own time (warrants_cases, record act)", () => {
+  const cases = actCases();
+  assert.equal(cases.length, 5);
+  for (const c of cases) {
+    const grant = w.readGrant(bytes(c.vector));
+    const act = c.act === undefined ? null : Date.parse(c.act);
+    const got = w.countsFor(grant, Date.parse(c.now), act) ? "counts" : "not-counted";
+    assert.equal(got, c.verdict, `${c.vector}: ${c.why}`);
+  }
+  assert.deepEqual([...new Set(cases.map((c) => c.verdict))].sort(), ["counts", "not-counted"]);
+});
 
 test("every replace case replaces or is outranked as it says (D46, outrank to replace)", () => {
   const cases = replaceCases();

@@ -27,6 +27,13 @@
  * `PRef#v1` in Java field order: v, name, kind, root, base, seq, size, nodes (optional), mode, sealing,
  * keyEpoch (optional), attrs (optional); tags `name` and `root`. A reader takes a head only through
  * {@link decodePRef}, the strict read of the wire encoding (HLC round six, 2026-11-08, F1, F3, R1).
+ *
+ * Scheduling (event-driven PDT, srad/agentspaces-pdt.md §10.3c; Java's `Refs.nextDueMillis` and `Pdt.runDue`): the
+ * engine runs no timer of its own and is not polled. {@link Refs.nextDue} answers when it next has work, from what it
+ * already tracks, and {@link Refs.tickDue} does only the work that is due; the `Pdt` facade runs the two as one task
+ * on the peer's loop. Whatever changes a ref outside a tick (an event of its space watch, a fetch that ends, a push
+ * bundle, this writer's own head, a read's heads) marks the ref and tells the {@link Refs.onChange} listeners, which
+ * wake that task at once. {@link Refs.tick} is the direct run: every ref's full tick, now.
  */
 
 import { compare, equals, utf8 } from "../bytes.js";
@@ -542,7 +549,9 @@ export const DEFAULT_CONFIG: RefsConfig = {
 };
 
 interface Own { entryId: string; root: string; base: string[]; writtenAt: number; lastRenewMillis: number;
-  supersededAtMillis: number | null; displaced: boolean }
+  supersededAtMillis: number | null; displaced: boolean;
+  /** After a failed renewal, the earliest time the next one is tried (Java's Own.renewalRetryAt). */
+  renewRetryAt: number }
 
 interface Pending { fetch: TreeFetch; head: Head; base: boolean; timedOut: boolean }
 
@@ -588,6 +597,13 @@ class State {
   /** The ids of every entry of the name read last, well formed or not, as Java's State.liveIds holds them. */
   liveIds = new Set<string>();
   subscription: Subscription<unknown> | null = null;
+  // ---- event-driven scheduling (srad/agentspaces-pdt.md §10.3c; Java's quiet tick, idle-loop O4)
+  /** Something this ref's tick reads changed since its last tick: it is due now. A new ref starts due. */
+  dirty = true;
+  /** The earliest wall time the last tick found time-based work for this ref (a lapse, a renewal, a grace, a retry). */
+  quietUntil: number | null = null;
+  /** The live entry ids the last tick read, which the backstop's sweep compares against what is live now. */
+  seenLive = "";
 
   constructor(readonly name: string, readonly kind: RefKind<unknown>, readonly space: Space, readonly mode: string) {
     this.spaceId = spaceIdLocal(`${space.peer.group}/${space.name}`);
@@ -673,6 +689,19 @@ export class Ref<T = unknown> {
   }
 }
 
+/**
+ * The ref engine of one facade: the refs by space and name, their heads, swaps, fetches and own heads.
+ *
+ * **Scheduling (event-driven, srad/agentspaces-pdt.md §10.3c; Java's `Refs.nextDueMillis` and `Pdt.runDue`).** The
+ * engine owns no timer and is never polled. {@link nextDue} answers when it next has work, computed from what it already
+ * tracks (each ref's deadline from its last tick, its ended fetches, its announced pushes, the push receiver's expiry);
+ * {@link tickDue} runs only the refs that are due, and the `Pdt` facade runs it as its task on the peer's loop, which
+ * then sleeps until the earliest deadline. A change outside a tick (every event of a ref's space watch, a fetch's end, a
+ * push bundle, an own head, a read that moved a ref's heads, a collection) marks the ref due and tells the
+ * {@link onChange} listeners, which wake that task at once. {@link sweep} is the backstop's look for work no wake
+ * announced. {@link tick} is the direct run, every ref at once, for tests and hand-driven fleets: nothing needs to call
+ * it periodically.
+ */
 export class Refs {
   private readonly states = new Map<string, State>();
   private readonly mergeFunctions = new Map<string, MergeFunction<unknown>>();
@@ -705,6 +734,177 @@ export class Refs {
     return this.peer.now();
   }
 
+  // ---- scheduling (event-driven PDT, srad/agentspaces-pdt.md §10.3c)
+
+  private readonly changeListeners: (() => void)[] = [];
+  /** Refs whose tick ran because it was due, by {@link tickDue}; for tests. */
+  dueTicks = 0;
+
+  /**
+   * Hears every change that makes a ref due outside a tick (Java's `Refs.onLocalChange` with the ref space's change
+   * signal): an event of a ref's space watch, a fetch that ended, a push bundle, this writer's own head, a read that
+   * moved a ref's heads, completeness forgotten. The listener only wakes; it never runs the work itself.
+   */
+  onChange(listener: () => void): () => void {
+    this.changeListeners.push(listener);
+    return () => {
+      const i = this.changeListeners.indexOf(listener);
+      if (i >= 0) {
+        this.changeListeners.splice(i, 1);
+      }
+    };
+  }
+
+  /** Marks a ref (every ref when null) due now and tells the listeners. */
+  private changed(state: State | null): void {
+    if (state === null) {
+      for (const each of this.states.values()) {
+        each.dirty = true;
+      }
+    } else {
+      state.dirty = true;
+    }
+    for (const listener of [...this.changeListeners]) {
+      try {
+        listener();
+      } catch {
+        // a listener's failure is its own
+      }
+    }
+  }
+
+  /**
+   * The earliest wall time this engine has work, or null for none (Java's `Refs.nextDueMillis`): now for a ref marked
+   * changed or whose fetch ended; the end of an announced push's grace for a head waiting on it; the deadline its last
+   * tick found ({@link quietUntilOf}: a live head's lapse, a lapsed head this reader may rewrite, an own head's renewal
+   * at half-life or its cancel after the grace, a failed fetch's backoff); and the push receiver's next expiry. There is
+   * no collector or retention deadline here: the TypeScript facade collects only when its host calls `collect`.
+   */
+  nextDue(): number | null {
+    if (this.closed) {
+      return null;
+    }
+    const now = this.now();
+    let due = this.receiver?.nextExpiry() ?? Number.POSITIVE_INFINITY;
+    for (const state of this.states.values()) {
+      due = Math.min(due, this.stateDue(state, now));
+    }
+    return Number.isFinite(due) ? due : null;
+  }
+
+  /** When one ref is next due: now when changed or a fetch of it ended, else a push grace's end or its quiet deadline. */
+  private stateDue(state: State, now: number): number {
+    if (state.dirty) {
+      return now;
+    }
+    let due = state.quietUntil ?? Number.POSITIVE_INFINITY;
+    for (const pending of state.pending.values()) {
+      if (pending.fetch.done) {
+        return now;
+      }
+    }
+    for (const root of state.recheck.keys()) {
+      // a head held back for its announced push is fetched when the grace ends; any other recheck is due now
+      const ready = state.stream === null ? null : this.receiver!.readyAt(state.stream, root);
+      due = Math.min(due, ready ?? now);
+    }
+    return due;
+  }
+
+  /**
+   * Runs only the work that is due now (Java's `Pdt.runDue` over `Refs.tick`, whose quiet refs return at once): the push
+   * receiver's expiry when it is due, and the tick of each ref {@link stateDue} says is due. Returns how many refs
+   * ticked. A ref whose deadline has not come does nothing.
+   */
+  tickDue(): number {
+    if (this.closed) {
+      return 0;
+    }
+    const now = this.now();
+    if (this.receiver !== null && (this.receiver.nextExpiry() ?? Number.POSITIVE_INFINITY) <= now) {
+      this.receiver.expire(now);
+    }
+    this.clearHeld(); // a push may have completed a root since the last tick
+    let ticked = 0;
+    for (const state of this.states.values()) {
+      if (this.stateDue(state, now) <= now) {
+        this.tickState(state, now);
+        ticked += 1;
+      }
+    }
+    this.dueTicks += ticked;
+    return ticked;
+  }
+
+  /**
+   * The look for work no wake announced (Java's `nextDueMillis` comparing the space's change signals): a ref whose live
+   * entries differ from the ones its last tick read, or whose fetch ended, is marked due; returns whether any was. The
+   * facade calls it on a run that neither a wake nor its deadline brought (the loop's backstop sweep), then ticks what
+   * is due and reports it through `DueLoop.foundOverdue`, so the loop counts the missed wake (EL-Q-REL-03).
+   */
+  sweep(): boolean {
+    if (this.closed) {
+      return false;
+    }
+    let found = false;
+    for (const state of this.states.values()) {
+      if (state.dirty) {
+        found = true; // marked changed, yet no wake ran it
+        continue;
+      }
+      const ended = [...state.pending.values()].some((p) => p.fetch.done);
+      this.liveEntries(state); // reads state.liveIds afresh
+      if (ended || liveSignature(state.liveIds) !== state.seenLive) {
+        state.dirty = true;
+        found = true;
+      }
+    }
+    return found;
+  }
+
+  /**
+   * The earliest wall time a ref's full tick has work that no change announces (Java's `Refs.nextDue(state, live, now)`):
+   * a live head lapses (the space's sweep raises EXPIRED then too, but the deadline does not lean on it); a lapsed head
+   * this reader may rewrite (a candidate of {@link tickState}'s PD-R-08 pass) expires; an own head is renewed at
+   * half-life (or after a failed renewal's retry) or cancelled once its grace ends; a failed fetch of a live head this
+   * reader follows fully ends its backoff. An own head that waits for a live version it supersedes adds nothing: that
+   * version's cancel is an event of the space watch. Infinity when none.
+   */
+  private quietUntilOf(state: State, live: Head[], now: number): number {
+    let due = Number.POSITIVE_INFINITY;
+    for (const head of live) {
+      due = Math.min(due, head.expiresAtMillis);
+    }
+    for (const root of [...state.previousLive, ...state.lastHeads.map((h) => h.root)]) {
+      const known = state.known.get(root);
+      if (known !== undefined && known.expiresAtMillis > now) {
+        due = Math.min(due, known.expiresAtMillis);
+      }
+    }
+    const halfLife = this.config.headLeaseMillis / 2;
+    for (const own of state.own.values()) {
+      if (own.supersededAtMillis !== null) {
+        if (!supersedesLive(own, live, new Set())) {
+          due = Math.min(due, own.supersededAtMillis + this.config.cancelGraceMillis);
+        }
+      } else {
+        due = Math.min(due, Math.max(own.lastRenewMillis + halfLife, own.renewRetryAt));
+      }
+    }
+    if (this.config.follow === "full") {
+      for (const head of live) {
+        const retry = state.retries.get(head.root);
+        if (retry !== undefined && !state.pending.has(head.root) && !state.ignoredEntries.has(head.entryId)
+            && !this.held(head.root)) {
+          due = Math.min(due, retry.dueAt);
+        }
+      }
+    }
+    // The tick just ran at `now`, so work it left due now is work it could not do (a head whose retry waits on a push):
+    // judged again after a retry's base, never in a loop.
+    return due <= now ? now + RETRY_BASE_MILLIS : due;
+  }
+
   // ---- held roots
 
   held(root: string): boolean {
@@ -725,8 +925,14 @@ export class Refs {
     return complete;
   }
 
-  /** Forgets cached completeness (after a collection removed nodes). */
+  /** Forgets cached completeness (after a collection removed nodes): every ref looks at its heads again, now. */
   forgetHeld(): void {
+    this.completeCache.clear();
+    this.changed(null);
+  }
+
+  /** Forgets cached completeness inside the engine's own work, which judges again by itself. */
+  private clearHeld(): void {
     this.completeCache.clear();
   }
 
@@ -750,6 +956,8 @@ export class Refs {
       for (const head of this.liveEntries(state)) {
         this.onHead(state, head);
       }
+      this.changed(state); // a new ref's first tick is due now
+
     } else if (state.kind.name !== kind) {
       throw new Error(`ref ${name} is a ${state.kind.name}, asked for as a ${kind}`);
     }
@@ -779,16 +987,22 @@ export class Refs {
     }
     this.receiver.follow(stream);
     const receiver = this.receiver;
-    this.peer.streamHandlers.set(stream, (_from, payload) => receiver.onBundle(stream, payload));
+    this.peer.streamHandlers.set(stream, (_from, payload) => {
+      const took = receiver.onBundle(stream, payload);
+      this.changed(state); // the bundle may have completed a root a head waits on
+      return took;
+    });
     state.stream = stream;
   }
 
   private subscribe(state: State): void {
     // a watch without a lease: the engine closes it itself, and no timer outlives the peer
+    // every event of the watch is a change of the ref space: it marks the ref and wakes the facade's task at once
     state.subscription = state.space.watch(state.template, (event) => {
       if (this.closed) {
         return;
       }
+      this.changed(state);
       const entry = event.entry;
       if (event.kind === "TAKEN") {
         state.takenEntries.add(entry.entryId);
@@ -841,7 +1055,8 @@ export class Refs {
     if (accepted.stored > 0) {
       this.deltasInline += 1;
       this.bytesReceived += accepted.bytes;
-      this.forgetHeld();
+      this.clearHeld();
+      this.changed(state);
     }
     this.nodesDropped += accepted.dropped;
   }
@@ -859,7 +1074,7 @@ export class Refs {
         // P2-P-02: the bundles that came first are stored now, and a push that completes the root needs no fetch;
         // otherwise the tick waits the push's grace before it fetches
         this.receiver!.expect(state.stream, head.root, head.push!);
-        this.forgetHeld();
+        this.clearHeld();
         if (this.held(head.root)) {
           state.recheck.delete(head.root);
           this.arrived(state, head, own);
@@ -1199,7 +1414,7 @@ export class Refs {
   private async awaitPush(state: State, head: Head, deadline: number): Promise<boolean> {
     while (this.pushWait(state, head.root) === "wait" && this.now() < deadline && !this.held(head.root)) {
       await new Promise((resolve) => setTimeout(resolve, PUSH_POLL_MILLIS));
-      this.forgetHeld();
+      this.clearHeld();
     }
     if (this.held(head.root)) {
       return true;
@@ -1227,13 +1442,18 @@ export class Refs {
     const pending: Pending = { fetch, head, base, timedOut: false };
     if (fetch.done) {
       if (fetch.complete) {
-        this.forgetHeld();
-        return null;
+        this.clearHeld();
+      } else {
+        this.failed(state, head.root);
       }
-      this.failed(state, head.root);
+      this.changed(state);
       return null;
     }
     state.pending.set(head.root, pending);
+    // the fetch's end, complete or failed, is the tick's work: no polling for it (a stand-in exchange may lack onDone)
+    if (typeof fetch.onDone === "function") {
+      fetch.onDone(() => this.changed(state));
+    }
     return pending;
   }
 
@@ -1272,7 +1492,7 @@ export class Refs {
     if (heads.length === 0) {
       return state.kind.empty(this.store);
     }
-    state.lastHeads = heads;
+    this.setLastHeads(state, heads);
     return this.materialize(state, heads);
   }
 
@@ -1550,7 +1770,7 @@ export class Refs {
     const heads = await this.loadableHeads(state);
     const current = heads.length === 0 ? state.kind.empty(this.store) : await this.materialize(state, heads);
     if (heads.length > 0) {
-      state.lastHeads = heads;
+      this.setLastHeads(state, heads);
     }
     this.store.record();
     let next: unknown;
@@ -1603,7 +1823,7 @@ export class Refs {
         }
         this.settle(state, takenHead.root);
       }
-      state.lastHeads = heads;
+      this.setLastHeads(state, heads);
       this.store.record();
       let next: unknown;
       let newRoot: string;
@@ -1727,7 +1947,7 @@ export class Refs {
       }
     }
     state.own.set(entryId, { entryId, root, base: [...(head["base"] as string[])], writtenAt: now, lastRenewMillis: now,
-      supersededAtMillis: null, displaced: false });
+      supersededAtMillis: null, displaced: false, renewRetryAt: 0 });
     const oldRoots = new Set(superseded.map((h) => h.root));
     for (const own of state.own.values()) {
       if (oldRoots.has(own.root) && own.supersededAtMillis === null) {
@@ -1745,7 +1965,17 @@ export class Refs {
     if (mine !== undefined) {
       state.lastHeads = [mine];
     }
+    this.changed(state); // a new own head, and the own heads it superseded, which the grace now times
     return entryId;
+  }
+
+  /** Records the heads a read or a swap used; the tick reads them (PD-R-08), so a change of roots wakes it. */
+  private setLastHeads(state: State, heads: Head[]): void {
+    const same = heads.length === state.lastHeads.length && heads.every((h, i) => h.root === state.lastHeads[i]!.root);
+    state.lastHeads = heads;
+    if (!same) {
+      this.changed(state);
+    }
   }
 
   private unpin(state: State, root: string): void {
@@ -1790,19 +2020,37 @@ export class Refs {
 
   // ---- the tick
 
+  /**
+   * The direct run (Java's `Refs.tick` under `runtime.directRun()`): every ref's full tick now, due or not, and the
+   * push receiver's expiry. Safe at any time, since each step judges its own state; nothing needs to call it
+   * periodically, as the `Pdt` facade runs {@link tickDue} on the peer's loop. Tests on virtual time and the
+   * backstop's sweep use it.
+   */
   tick(): void {
     if (this.closed) {
       return;
     }
     const now = this.now();
     this.receiver?.expire(now);
-    this.forgetHeld(); // a push may have completed a root since the last tick
+    this.clearHeld(); // a push may have completed a root since the last tick
     for (const state of this.states.values()) {
       this.tickState(state, now);
     }
   }
 
   private tickState(state: State, now: number): void {
+    state.dirty = false; // a change from here on (this tick's own cancel or write among them) makes the ref due again
+    try {
+      this.fullTick(state, now);
+    } finally {
+      // what the next tick waits for: the deadline below, or a change; the live ids the backstop's sweep compares
+      const live = this.liveEntries(state);
+      state.quietUntil = this.quietUntilOf(state, live, now);
+      state.seenLive = liveSignature(state.liveIds);
+    }
+  }
+
+  private fullTick(state: State, now: number): void {
     const live = this.liveEntries(state);
     const liveRoots = new Set(live.map((h) => h.root));
     const basesInUse = new Set<string>();
@@ -1839,7 +2087,7 @@ export class Refs {
     }
     for (const [root, pending] of [...state.pending]) {
       if (this.held(root)) {
-        this.forgetHeld();
+        this.clearHeld();
         this.settle(state, root);
         if (!pending.base) {
           this.recordVersion(state, root);
@@ -1884,7 +2132,11 @@ export class Refs {
     }
     const halfLife = this.config.headLeaseMillis / 2;
     const cancellable = this.cancellable(state, live);
-    for (const own of [...state.own.values()]) {
+    // oldest first, so an own chain goes in one tick: a version cancelled here is no longer live for the next
+    const seqs = new Map(live.map((h) => [h.entryId, h.seq] as const));
+    const gone = new Set<string>();
+    const owned = [...state.own.values()].sort((x, y) => (seqs.get(x.entryId) ?? Infinity) - (seqs.get(y.entryId) ?? Infinity));
+    for (const own of owned) {
       const superseded = cancellable.has(own.root) || (own.displaced && own.base.every((b) => !liveRoots.has(b)));
       if (own.supersededAtMillis === null && superseded) {
         own.supersededAtMillis = now;
@@ -1892,7 +2144,10 @@ export class Refs {
         own.supersededAtMillis = null;
       }
       if (own.supersededAtMillis !== null) {
-        if (now - own.supersededAtMillis >= this.config.cancelGraceMillis) {
+        // after the grace, and once no version it supersedes is live, whoever owns it (Java's Refs.supersedesLive):
+        // cancelled first, it would leave that version superseded through no live entry, a head again (PD-R-06)
+        if (now - own.supersededAtMillis >= this.config.cancelGraceMillis && !supersedesLive(own, live, gone)) {
+          gone.add(own.entryId);
           try {
             this.peer.cancelEntry(state.space.name, own.entryId, state.space.agent);
           } catch {
@@ -1907,7 +2162,7 @@ export class Refs {
         }
         continue;
       }
-      if (now - own.lastRenewMillis >= halfLife) {
+      if (now - own.lastRenewMillis >= halfLife && now >= own.renewRetryAt) {
         try {
           if (this.peer.states.has(own.entryId) && state.liveIds.has(own.entryId)) {
             this.peer.renewEntry(state.space.name, own.entryId, this.config.headLeaseMillis, state.space.agent);
@@ -1917,7 +2172,8 @@ export class Refs {
             state.ownEntries.delete(own.entryId);
           }
         } catch {
-          // the next tick tries again
+          // tried again after a short retry, never in a loop (Java's renewalRetryAt)
+          own.renewRetryAt = now + Math.max(1, Math.min(RETRY_BASE_MILLIS, halfLife / 4));
         }
       }
     }
@@ -1996,8 +2252,9 @@ export class Refs {
     state.ownEntries.add(entryId);
     const now = this.now();
     state.own.set(entryId, { entryId, root: head.root, base: head.base, writtenAt: now, lastRenewMillis: now, supersededAtMillis: null,
-      displaced: false });
+      displaced: false, renewRetryAt: 0 });
     this.headsRewritten += 1;
+    this.changed(state);
     this.liveEntries(state);
   }
 
@@ -2145,3 +2402,19 @@ export function acceptInline(store: NodeStore, root: string, nodes: Uint8Array[]
 }
 
 export type { CborValue };
+
+/** The ids of a ref's entries a tick read, in one string: what the backstop's sweep compares (§10.3c). */
+function liveSignature(ids: ReadonlySet<string>): string {
+  return [...ids].sort().join(",");
+}
+
+/**
+ * Whether a version an own entry supersedes is still live, as Java's `Refs.supersedesLive`: a live entry whose root
+ * the own entry names as a base, with a lower seq (a later entry for the same root, a revert, supersedes nothing of
+ * it), and not cancelled earlier in the same pass. The own entry stays until it is gone, so a parent and its child
+ * owned by different writers go parent first, and the parent never becomes a head again (PD-R-03, PD-R-06).
+ */
+function supersedesLive(own: { entryId: string; base: readonly string[] }, live: readonly Head[], gone: ReadonlySet<string>): boolean {
+  const seq = live.find((h) => h.entryId === own.entryId)?.seq ?? Infinity;
+  return live.some((h) => h.seq < seq && own.base.includes(h.root) && !gone.has(h.entryId));
+}

@@ -26,7 +26,12 @@
  * with a lease, run only when the card's `invoke-ops` lists the operation
  * (and, under an authorizer, only when the requester holds
  * `aspace:connector-invoke:<asset>:<operation>`), its result written, and
- * the take completed.
+ * the take completed. An operation whose card names a desk in `hitl.<operation>`
+ * runs only with that desk's approval when an `approvalGate` is given (SPEC §6.1a
+ * conventions, v0.1.38; `hitl.ts`). `withdrawResults(asset)` takes this
+ * connector's live results for an asset back after a source change (CC-L-09), and
+ * an answer whose asset changed while it was read is answered again
+ * (srad/a2ui-remix.md §10.22, L12).
  *
  * Every bound here is a per-message size or a per-source retention exposed
  * as an option; nothing caps the fleet.
@@ -35,8 +40,11 @@
 import { Peer, Space, Taken, Template, cbor, durationMillis, eq, oneOf, parseDurationMillis, toPayload } from "@agentspaces/client";
 import type { wire } from "@agentspaces/client";
 import { Authorizer, invokeScope, scopeName } from "./authorizer.js";
-import { AssetChange, AssetInvocation, AssetInvocationResult, DataQuery, DataResult, InvokeError, StringMap,
-  canonicalHash } from "./entries.js";
+import { AssetChange, AssetInvocation, AssetInvocationResult, DataQuery, DataResult, SchemaRef,
+  UNKNOWN_SCHEMA, canonicalHash } from "./entries.js";
+import type { InvokeError } from "./entries.js";
+import { parseConformsTo } from "./datacards.js";
+import { ApprovalGate, KEY as HITL_KEY } from "./hitl.js";
 import { AssetProvider, Change, InvokeResult, accessList, isMaterializing } from "./provider.js";
 
 type Dict = wire.Dict;
@@ -83,9 +91,26 @@ export type ConnectorOptions = {
   invocationRetention?: number | string;
   /** The fleet's authorizer (JS-C-02); none advertises and runs everything. */
   authorizer?: Authorizer | null;
+  /**
+   * The source gate (SPEC §6.1a conventions, v0.1.38): an operation whose card names a desk in
+   * `hitl.<operation>` runs only with an approval of that desk. Without one, such an operation runs as any other.
+   */
+  approvalGate?: ApprovalGate | null;
   /** Where warnings go; default silent. */
   log?: (line: string) => void;
 };
+
+/** How many times a query is answered again when its asset changed while it was answered (§10.22). */
+export const ANSWER_RETRIES = 3;
+/**
+ * srad/a2ui-remix.md §6.8 L12: the longest lease of the answer that stands after `ANSWER_RETRIES`, when its asset
+ * changed while each answer was read (`ConnectorRuntime.CAPPED_ANSWER_LEASE`). A burst of changes then leaves no
+ * stale answer beyond it.
+ */
+export const CAPPED_ANSWER_LEASE_MS = 2_000;
+
+/** One live query result this connector wrote, so a source change can withdraw it (CC-L-09). */
+type Issued = { entryId: string; until: number };
 
 /** One remembered answer, so a retried invocation (same id) never re-runs the target here. */
 type Answered = { result: AssetInvocationResult; at: number };
@@ -93,6 +118,8 @@ type Answered = { result: AssetInvocationResult; at: number };
 export class ConnectorRuntime {
   /** How many queries this connector executed against its source. */
   executed = 0;
+  /** Queries answered with typed items (SPEC §6.1a), a subset of `executed`. */
+  typedAnswers = 0;
   /** How many queries a live space result answered with no source execution. */
   servedFromSpace = 0;
   /** How many source changes this connector materialized into the change space. */
@@ -103,13 +130,25 @@ export class ConnectorRuntime {
   refused = 0;
   /** How many retried invocations were answered from the remembered result. */
   repeated = 0;
+  /** How many live query results `withdrawResults` took back. */
+  withdrawn = 0;
 
   readonly data: Space;
   readonly changes: Space;
   readonly tasks: Space;
   private readonly freshnessByAsset = new Map<string, number>();
   private readonly invokeOpsByAsset = new Map<string, Set<string>>();
+  private readonly cardsByAsset = new Map<string, Dict>();
   private readonly answered = new Map<string, Answered>();
+  /** This connector's live query results by asset, so a source change can withdraw them (CC-L-09). */
+  private readonly resultsByAsset = new Map<string, Issued[]>();
+  /**
+   * srad/a2ui-remix.md §10.22: each asset's change count, bumped by `withdrawResults`. An answer notes it before it
+   * reads the source and looks again once its result is registered: a change that landed in between found nothing
+   * yet to withdraw, so the answer withdraws its own result and answers again.
+   */
+  private readonly changesByAsset = new Map<string, number>();
+  private approvals: ApprovalGate | null;
   private readonly connectorName: string;
   private readonly defaultFreshness: number;
   private readonly queryLease: number;
@@ -141,6 +180,7 @@ export class ConnectorRuntime {
     this.maxInlineResultBytes = options.maxInlineResultBytes ?? INLINE_PAYLOAD_LIMIT;
     this.invocationRetention = durationMillis(options.invocationRetention ?? "24h");
     this.gate = options.authorizer ?? null;
+    this.approvals = options.approvalGate ?? null;
     this.log = options.log ?? (() => undefined);
   }
 
@@ -153,6 +193,38 @@ export class ConnectorRuntime {
   authorizer(authorizer: Authorizer): this {
     this.gate = authorizer;
     return this;
+  }
+
+  /**
+   * Gives the runtime the source gate (SPEC §6.1a conventions, v0.1.38): an operation whose card names a desk in
+   * `hitl.<operation>` runs only with an approval of that desk.
+   */
+  approvalGate(gate: ApprovalGate): this {
+    this.approvals = gate;
+    return this;
+  }
+
+  /**
+   * Withdraws this connector's live query results for an asset, so the next query for it reaches the source
+   * instead of a result that predates a source change (CC-L-09). Returns how many results were withdrawn.
+   */
+  withdrawResults(asset: string): number {
+    // before the removal: an answer registering meanwhile sees it (§10.22)
+    this.changesByAsset.set(asset, this.changeCount(asset) + 1);
+    const held = this.resultsByAsset.get(asset);
+    this.resultsByAsset.delete(asset);
+    if (held === undefined) {
+      return 0;
+    }
+    const now = this.peer.now();
+    let n = 0;
+    for (const issued of held) {
+      if (issued.until > now && this.cancel(issued)) {
+        n += 1;
+      }
+    }
+    this.withdrawn += n;
+    return n;
   }
 
   /** The assets currently advertised. */
@@ -204,6 +276,7 @@ export class ConnectorRuntime {
       }
       this.freshnessByAsset.set(asset, this.parseFreshness(String(card["freshness"])));
       this.invokeOpsByAsset.set(asset, new Set(accessList(card, "invoke-ops")));
+      this.cardsByAsset.set(asset, card);
       this.peer.publishAd(ASSET_CARD_TYPE, card);
       published.push(card);
     }
@@ -253,7 +326,7 @@ export class ConnectorRuntime {
     // ASF-009: the asker's queryHash is untrusted input. Recompute the canonical hash for the
     // dedupe check and the stored result, so a client-chosen hash can neither transplant a
     // result nor pre-poison the hash honest askers will compute.
-    const hash = canonicalHash(query.asset, query.parameters);
+    const hash = canonicalHash(query.asset, query.parameters, query.accepts);
     if (hash !== query.queryHash) {
       this.log(`dropping query with forged hash for asset ${query.asset}`);
       this.completeQuietly(taken);
@@ -268,17 +341,30 @@ export class ConnectorRuntime {
         taken.complete();
         return;
       }
-      const answered = await this.provider.query(query.asset, query.parameters);
+      let seen = this.changeCount(query.asset); // before the read of the source (§10.22)
+      let result = this.bounded(await this.negotiate(query, hash), query, hash);
       this.executed += 1;
-      let result = new DataResult(hash, query.asset, answered.rows, answered.error, this.connectorName);
-      const size = cbor.dumps(toPayload(result)).length;
-      if (size > this.maxInlineResultBytes && this.peer.content === null) {
-        // No content swarm on this peer: nothing would carry the bytes, so name the limit instead.
-        result = new DataResult(hash, query.asset, [],
-          `result of ${size} bytes exceeds the ${this.maxInlineResultBytes}-byte inline limit (maxInlineResultBytes)`,
-          this.connectorName);
+      let issued = this.track(query.asset, taken.complete(result, freshness), freshness);
+      // srad/a2ui-remix.md §10.22: a change that landed between the read and the registration withdrew nothing of
+      // this answer, which would then serve every identical query for its whole lease. Withdraw it and answer
+      // again, a bounded number of times.
+      for (let retry = 1; issued !== null && this.changeCount(query.asset) !== seen; retry++) {
+        if (retry > ANSWER_RETRIES) {
+          // L12: the last answer stands, but for at most CAPPED_ANSWER_LEASE_MS, so a change that kept coming while
+          // it was read is seen by the next identical query after that, change or no change
+          const capped = Math.min(freshness, CAPPED_ANSWER_LEASE_MS);
+          this.untrack(query.asset, issued);
+          this.track(query.asset, this.data.write(result, capped), capped);
+          this.log(`asset ${query.asset} changed while each of its last ${ANSWER_RETRIES + 1} answers was read; `
+            + `the last stands for ${capped} ms, or until the next change withdraws it`);
+          break;
+        }
+        this.untrack(query.asset, issued);
+        seen = this.changeCount(query.asset);
+        result = this.bounded(await this.negotiate(query, hash), query, hash);
+        this.executed += 1;
+        issued = this.track(query.asset, this.data.write(result, freshness), freshness);
       }
-      taken.complete(result, freshness);
     } catch (e) {
       this.log(`query failed for asset ${query.asset}: ${String(e)}`);
       try {
@@ -288,6 +374,112 @@ export class ConnectorRuntime {
         // The take lease lapsed; the query reappears for a retry.
       }
     }
+  }
+
+  /**
+   * SPEC §6.1a: typed items when the asker accepts them and the provider answers typed; text rows
+   * otherwise, written only for an asker that accepts no other form. `accepts` may name one of the
+   * data card's schemas as `schema:<iri>@<version>` (srad/a2ui-remix.md §6.3.6 L4): the answer is in
+   * that schema, or a refusal with `unknown-schema`; a schema the card does not list in `conformsTo`
+   * is refused before the provider runs. The entry asks for typed items, so it implies `items`.
+   */
+  private async negotiate(query: DataQuery, hash: string): Promise<DataResult> {
+    let wanted: SchemaRef | null;
+    try {
+      wanted = query.acceptedSchema();
+    } catch (e) {
+      return this.refusedSchema(query, hash, new SchemaRef("", "", ""), e instanceof Error ? e.message : String(e));
+    }
+    if (wanted !== null) {
+      const card = this.cardsByAsset.get(query.asset);
+      const listed = card === undefined ? null : parseConformsTo(String(((card["access"] ?? {}) as Dict)["conformsTo"] ?? ""));
+      if (listed !== null && !listed.some((r) => r.iri === wanted!.iri && r.version === wanted!.version)) {
+        return this.refusedSchema(query, hash, wanted, `the asset ${query.asset} conforms to `
+          + `${listed.map((r) => `${r.iri}@${r.version}`).join(",")}, not to ${wanted.iri}@${wanted.version}`);
+      }
+      const typed = this.provider.queryItems === undefined ? null
+        : await this.provider.queryItems(query.asset, query.parameters, wanted);
+      if (typed === null) {
+        return this.refusedSchema(query, hash, wanted, `the asset ${query.asset} answers no typed items`);
+      }
+      if (!typed.errorCode && (typed.schema.iri !== wanted.iri || typed.schema.version !== wanted.version)) {
+        // AssetProvider.queryItems(asset, params, schema)'s default: a provider of one schema answers in it only
+        return this.refusedSchema(query, hash, wanted, `the asset ${query.asset} answers in `
+          + `${typed.schema.iri}@${typed.schema.version}, not in ${wanted.iri}@${wanted.version}`);
+      }
+      this.typedAnswers += 1;
+      return new DataResult(hash, query.asset, [], typed.error ?? null, this.connectorName, typed.schema,
+        typed.items, typed.page ?? null, typed.asOf ?? null, typed.errorCode ?? "");
+    }
+    const typed = query.acceptsItems() && this.provider.queryItems !== undefined
+      ? await this.provider.queryItems(query.asset, query.parameters) : null;
+    if (typed !== null) {
+      this.typedAnswers += 1;
+      return new DataResult(hash, query.asset, [], typed.error ?? null, this.connectorName, typed.schema,
+        typed.items, typed.page ?? null, typed.asOf ?? null, typed.errorCode ?? "");
+    }
+    const answered = await this.provider.query(query.asset, query.parameters);
+    return new DataResult(hash, query.asset, answered.rows, answered.error, this.connectorName);
+  }
+
+  /**
+   * The result as written: one above the inline limit, with no content swarm on this peer to carry the bytes,
+   * becomes an error naming the limit.
+   */
+  private bounded(result: DataResult, query: DataQuery, hash: string): DataResult {
+    const size = cbor.dumps(toPayload(result)).length;
+    if (size > this.maxInlineResultBytes && this.peer.content === null) {
+      return new DataResult(hash, query.asset, [],
+        `result of ${size} bytes exceeds the ${this.maxInlineResultBytes}-byte inline limit (maxInlineResultBytes)`,
+        this.connectorName);
+    }
+    return result;
+  }
+
+  /** Registers a result this connector wrote, so `withdrawResults` can take it back; null when none was written. */
+  private track(asset: string, entryId: string | null, lease: number): Issued | null {
+    if (entryId === null) {
+      return null;
+    }
+    const now = this.peer.now();
+    const mine: Issued = { entryId, until: now + lease };
+    const held = (this.resultsByAsset.get(asset) ?? []).filter((issued) => issued.until > now);
+    held.push(mine);
+    this.resultsByAsset.set(asset, held);
+    return mine;
+  }
+
+  /** Withdraws one result this connector registered, already withdrawn or not. */
+  private untrack(asset: string, issued: Issued): void {
+    this.cancel(issued);
+    const held = this.resultsByAsset.get(asset);
+    if (held !== undefined) {
+      const i = held.indexOf(issued);
+      if (i >= 0) {
+        held.splice(i, 1);
+      }
+    }
+  }
+
+  /** Cancels one written result; false when its lease lapsed meanwhile or it is gone. */
+  private cancel(issued: Issued): boolean {
+    try {
+      this.peer.cancelEntry(this.data.name, issued.entryId, this.data.agent);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The asset's change count (§10.22). */
+  private changeCount(asset: string): number {
+    return this.changesByAsset.get(asset) ?? 0;
+  }
+
+  /** A typed refusal with `unknown-schema` (L4), naming the schema the asker asked for. */
+  private refusedSchema(query: DataQuery, hash: string, schema: SchemaRef, why: string): DataResult {
+    this.typedAnswers += 1;
+    return new DataResult(hash, query.asset, [], why, this.connectorName, schema, [], null, null, UNKNOWN_SCHEMA);
   }
 
   // ------------------------------------------------------------ invocations
@@ -319,7 +511,9 @@ export class ConnectorRuntime {
    * One invocation under the claim lattice (JS-C-03): refused with an error
    * result naming the rule when the operation is absent from the card's
    * `invoke-ops` (JS-C-07) or the requester lacks the invoke scope
-   * (JS-C-02); otherwise run once, its result remembered so a retry with
+   * (JS-C-02), or, under the source gate, when the card names a desk in
+   * `hitl.<operation>` and the call carries no approval that holds (SPEC §6.1a
+   * conventions, v0.1.38); otherwise run once, its result remembered so a retry with
    * the same id is answered without a second run; the result written, then
    * the take completed.
    */
@@ -338,9 +532,12 @@ export class ConnectorRuntime {
       }
       return;
     }
+    const started = performance.now();
     const requester = this.requesterOf(id);
     const allowed = this.invokeOpsByAsset.get(invocation.asset) ?? new Set<string>();
     let result: AssetInvocationResult;
+    let approvalWhy: string | null = null;
+    let refusedBy = true;
     if (!allowed.has(invocation.operation)) {
       this.refused += 1;
       result = AssetInvocationResult.refused(invocation, "unknown-operation", "invoke-ops",
@@ -353,11 +550,31 @@ export class ConnectorRuntime {
       result = AssetInvocationResult.refused(invocation, "refused-scope",
         scopeName("CONNECTOR_INVOKE", invokeScope(invocation.asset, invocation.operation)),
         `requester ${requester ?? "unknown"} is not permitted to invoke '${invocation.operation}' on '${invocation.asset}'`);
+    } else if ((approvalWhy = this.approvalRefusal(invocation)) !== null) {
+      // SPEC §6.1a conventions (v0.1.38): the source gate, once the requester may call the operation at all; an
+      // approval is used up only by a call that passes
+      this.refused += 1;
+      const colon = approvalWhy.indexOf(":");
+      result = AssetInvocationResult.refused(invocation,
+        (colon > 0 ? approvalWhy.slice(0, colon) : "approval-required") as InvokeError,
+        HITL_KEY + invocation.operation, approvalWhy);
     } else {
+      refusedBy = false;
       result = await this.run(invocation);
+    }
+    if (refusedBy) {
+      // MNT-03: a refusal says which rule refused and how long the judgement took
+      this.log(`invocation ${id} of ${invocation.asset}#${invocation.operation} refused: ${result.error} `
+        + `(rule ${String(result.result["rule"] ?? "")}, ${(performance.now() - started).toFixed(2)} ms)`);
     }
     this.remember(id, result);
     this.finish(taken, result);
+  }
+
+  /** Why the source gate refuses the call, or null when no gate is set, the asset is not this connector's, or it passes. */
+  private approvalRefusal(invocation: AssetInvocation): string | null {
+    const card = this.cardsByAsset.get(invocation.asset);
+    return this.approvals === null || card === undefined ? null : this.approvals.refusal(card, invocation);
   }
 
   private async run(invocation: AssetInvocation): Promise<AssetInvocationResult> {
@@ -402,6 +619,11 @@ export class ConnectorRuntime {
   }
 
   private remember(id: string, result: AssetInvocationResult): void {
+    if (!result.ok && result.error === "approval-pending") {
+      // srad/replica-caught-up.md §20, as Java's: a pending approval ran nothing and is not final, so a retry under
+      // the same id is judged again and runs once the approval arrives
+      return;
+    }
     const now = this.peer.now();
     for (const [key, entry] of this.answered) {
       if (now - entry.at > this.invocationRetention) {
@@ -424,7 +646,8 @@ export class ConnectorRuntime {
     }
     const freshness = this.freshnessByAsset.get(change.asset) ?? this.defaultFreshness;
     try {
-      this.changes.write(new AssetChange(change.asset, change.key, change.row, this.connectorName), freshness);
+      this.changes.write(new AssetChange(change.asset, change.key, change.row, this.connectorName,
+        change.schema ?? null, change.item ?? null, change.op ?? ""), freshness);
       this.materialized += 1;
     } catch (e) {
       this.log(`materializing change ${change.key} of asset ${change.asset} failed: ${String(e)}`);

@@ -240,7 +240,22 @@ export async function flushMicrotasks(): Promise<void> {
 /** A task of a {@link DueLoop}: runs at `now` (monotonic) and returns its next deadline, or null to wait for a wake. */
 export type DueRun = (nowMono: number) => number | null;
 
-type DueTask = { name: string; run: DueRun; due: number | null; runs: number; failures: number; lastRunAt: number | null };
+type DueTask = { name: string; run: DueRun; due: number | null; runs: number; failures: number; lastRunAt: number | null;
+  /** When `due` was last set (monotonic), for the slew share of the missed-wake slack. */
+  dueSetAt: number;
+  /** Backstop sweeps that found work in this task no wake announced (Java's `backstopFound`). */
+  backstopFound: number };
+
+/** A sweep counts a task as missed only when it found work due this much before the deadline the loop held, plus the slew. */
+export const MISSED_SLACK_MILLIS = 1;
+/**
+ * The slew share of the slack: a 2,000th of how long the loop held the deadline. A wall deadline converted to the
+ * monotonic base on each run can come up to 500 ppm earlier for the same wall instant (Java's NodeLoop.SLEW_DIVISOR).
+ */
+export const SLEW_DIVISOR = 2_000;
+
+/** The overdue report of the task running now ({@link DueLoop.foundOverdue}); null outside a run. */
+let overdueSlot: { due: number | null } | null = null;
 
 /** What a loop reports about itself (the watchdog's and an operator's view). */
 export type LoopHealth = {
@@ -255,6 +270,14 @@ export type LoopHealth = {
   lastLateMillis: number;
   /** Backstop wakes that found a task past its deadline and not run: a missed wake, which is a bug. */
   missedWakes: number;
+  /** Runs that swept every task because the backstop came due. */
+  backstopRuns: number;
+  /**
+   * Per task, the sweeps that found work no wake announced (Java's `backstopFound`, EL-Q-REL-03): a task the sweep alone
+   * ran that returned a deadline earlier than the one the loop held, or reported overdue work ({@link
+   * DueLoop.foundOverdue}) due before it, beyond the slack. Each is a missed wake, which is a bug; it stays 0.
+   */
+  backstopFound: { [task: string]: number };
   /** Times the watchdog re-armed this loop because its timer had not fired long past its deadline. */
   reinitialised: number;
   /** Wall steps the loop saw (each asked every task again). */
@@ -297,6 +320,16 @@ export type DueLoopOptions = {
  * a task early is always safe. The loop checks for a wall step on every wake and asks every task again on one, since
  * tasks anchor deadlines on wall-clock expiries.
  *
+ * **The backstop sweep (Java's NodeLoop, EL-Q-REL-03; the Ruby `NodeLoop` the same).** Once a backstop period has
+ * passed since the last sweep ({@link backstopMillis}, 60 s), the next run runs every task, due or not: a sweep. A task
+ * the sweep alone ran (neither due nor woken) judges its own state, so it does nothing unless it finds work, and a
+ * change that woke nobody is caught here at the latest. The sweep counts what it finds per task in
+ * {@link LoopHealth.backstopFound}: the task returned a deadline earlier than the one the loop held, or it called
+ * {@link DueLoop.foundOverdue} during the run with work due before that deadline, either beyond the slack of
+ * {@link MISSED_SLACK_MILLIS} plus a {@link SLEW_DIVISOR}th of how long the loop held the deadline (so a wall deadline
+ * that only slewed against the monotonic clock is no find). A deadline that simply came is a due run, not a sweep, and
+ * is never counted. A find is a missed wake, a bug made visible; it stays 0.
+ *
  * The loop is a single sequential process: its runs never overlap (a run scheduled while another runs waits for it),
  * and it holds no state another loop reads.
  */
@@ -311,14 +344,31 @@ export class DueLoop {
   private running = false;
   private stopped = false;
   private wakeQueued = false;
+  /** When the next sweep is due (monotonic): one backstop after the loop was made, then after each sweep. */
+  private backstopAt: number;
   private stats = { runs: 0, wakes: 0, failures: 0, lastLateMillis: 0, missedWakes: 0, reinitialised: 0, wallSteps: 0,
-    lateWakes: 0 };
+    lateWakes: 0, backstopRuns: 0 };
 
   constructor(readonly timers: TimerPort, private readonly options: DueLoopOptions = {}) {
     this.mono = monotonicOf(timers);
     this.backstopMillis = options.backstopMillis ?? 60_000;
     this.retryMillis = options.retryMillis ?? 1_000;
     this.steps = new WallStepDetector(options.wall ?? Date.now, this.mono);
+    this.backstopAt = this.mono() + this.backstopMillis;
+  }
+
+  /**
+   * Tells the loop, from inside a task's run, that the run just did work of its own that was due at `dueMono` on the
+   * loop's monotonic clock (Java's `NodeLoop.foundOverdue`, srad/agentspaces-event-loop.md EL-Q-REL-03, §10.47). A task
+   * that decides "due now" for itself from inputs no wake covers calls it before doing that work. When the run was a
+   * backstop sweep that alone ran the task and the loop held a later deadline (beyond the slack), the sweep counts as
+   * one that found work. On a due or woken run it counts nothing, and outside a run it does nothing. The earliest
+   * report of a run is the one judged.
+   */
+  static foundOverdue(dueMono: number): void {
+    if (overdueSlot !== null && (overdueSlot.due === null || dueMono < overdueSlot.due)) {
+      overdueSlot.due = dueMono;
+    }
   }
 
   /** The loop's monotonic clock. */
@@ -328,7 +378,8 @@ export class DueLoop {
 
   /** Adds (or replaces) a task, due at `firstDue` (now by default; null waits for a wake). */
   add(name: string, run: DueRun, firstDue: number | null = this.mono()): this {
-    this.tasks.set(name, { name, run, due: firstDue, runs: 0, failures: 0, lastRunAt: null });
+    this.tasks.set(name, { name, run, due: firstDue, runs: 0, failures: 0, lastRunAt: null, dueSetAt: this.mono(),
+      backstopFound: 0 });
     this.arm();
     return this;
   }
@@ -375,6 +426,7 @@ export class DueLoop {
     const task = this.tasks.get(name);
     if (task !== undefined) {
       task.due = due;
+      task.dueSetAt = this.mono();
       this.arm();
     }
   }
@@ -432,7 +484,13 @@ export class DueLoop {
     const overdue = [...this.tasks.values()]
       .filter((t) => t.due !== null && now - t.due > graceMillis)
       .map((t) => t.name);
-    return { running: !this.stopped && !this.paused, ...this.stats, overdue, nextDue: this.nextDue() };
+    const backstopFound: { [task: string]: number } = {};
+    for (const task of this.tasks.values()) {
+      if (task.backstopFound > 0) {
+        backstopFound[task.name] = task.backstopFound;
+      }
+    }
+    return { running: !this.stopped && !this.paused, ...this.stats, backstopFound, overdue, nextDue: this.nextDue() };
   }
 
   /**
@@ -483,14 +541,14 @@ export class DueLoop {
     this.armedFor = null;
   }
 
-  /** Arms the one timer at the earliest deadline, never later than the backstop. */
+  /** Arms the one timer at the earliest deadline, never later than the next sweep. */
   private arm(): void {
     if (this.stopped || this.paused || this.running || this.wakeQueued) {
       return;
     }
     const now = this.mono();
     const next = this.nextDue();
-    const at = Math.min(next ?? Number.POSITIVE_INFINITY, now + this.backstopMillis);
+    const at = Math.min(next ?? Number.POSITIVE_INFINITY, Math.max(now, this.backstopAt));
     if (this.armedFor !== null && this.armedFor === at) {
       return;
     }
@@ -521,7 +579,8 @@ export class DueLoop {
       // Owner decision 3 of 2026-11-23: the loop's own timer more than 30 s late with no wall step is a wake (a frozen
       // process), answered before any task runs, so nothing judges by time the process did not run.
     } else if (backstop) {
-      // Woken by the backstop with nothing due: run nothing. A task that was due and not run is a missed wake.
+      // Woken by the backstop with nothing due: runDue sweeps every task (and counts what the sweep finds). A task
+      // whose deadline passed a whole backstop ago without a run is a lost timer, counted here.
       for (const task of this.tasks.values()) {
         if (task.due !== null && task.due < now - this.backstopMillis) {
           this.stats.missedWakes += 1;
@@ -595,6 +654,18 @@ export class DueLoop {
     return true;
   }
 
+  /**
+   * Whether a run the sweep alone asked for found work (Java's NodeLoop rule): the task returned a deadline earlier than
+   * the one the loop held, or reported overdue work due before it, beyond {@link MISSED_SLACK_MILLIS} plus the slew
+   * share of how long the loop held the deadline.
+   */
+  private foundWork(task: DueTask, held: number | null, next: number | null, reported: number | null, now: number): boolean {
+    const slack = MISSED_SLACK_MILLIS + Math.max(0, now - task.dueSetAt) / SLEW_DIVISOR;
+    const earlier = next !== null && (held === null || next < held - slack);
+    const overdue = reported !== null && (held === null || reported < held - slack);
+    return earlier || overdue;
+  }
+
   private runDue(): void {
     if (this.running) {
       return;
@@ -604,7 +675,14 @@ export class DueLoop {
       // A task a run makes due (a wake inside a run) runs in the same pass, at most a bounded number of times.
       for (let pass = 0; pass < 4; pass++) {
         const now = this.mono();
-        const due = [...this.tasks.values()].filter((t) => t.due !== null && t.due <= now);
+        // The backstop sweep (Java's `sweep = now - backstopAt >= 0`): on the first pass of a run once a backstop has
+        // passed, every task runs, due or not; each judges its own state (DW-1).
+        const sweep = pass === 0 && now >= this.backstopAt;
+        if (sweep) {
+          this.backstopAt = now + this.backstopMillis;
+          this.stats.backstopRuns += 1;
+        }
+        const due = [...this.tasks.values()].filter((t) => sweep || (t.due !== null && t.due <= now));
         if (due.length === 0) {
           break;
         }
@@ -612,23 +690,38 @@ export class DueLoop {
           if (this.tasks.get(task.name) !== task || this.stopped) {
             continue;
           }
+          const held = task.due;
+          const sweptOnly = sweep && (held === null || held > now); // neither due nor woken: the sweep alone ran it
           task.due = null;
           task.runs += 1;
           task.lastRunAt = now;
           this.stats.runs += 1;
           let next: number | null;
+          let threw = false;
+          const outer = overdueSlot; // a nested loop's run keeps its own report
+          const slot: { due: number | null } = { due: null };
+          overdueSlot = slot;
           try {
             next = task.run(now);
           } catch (e) {
+            threw = true;
             task.failures += 1;
             this.stats.failures += 1;
             this.options.log?.(`${this.options.name ?? "loop"}: task ${task.name} failed: `
               + `${e instanceof Error ? e.message : String(e)}`);
             next = now + this.retryMillis;
+          } finally {
+            overdueSlot = outer;
+          }
+          if (sweptOnly && !threw && this.foundWork(task, held, next, slot.due, now)) {
+            task.backstopFound += 1; // once per run, however much it found
+            this.options.log?.(`${this.options.name ?? "loop"}: the backstop sweep found work in ${task.name} that no wake `
+              + "announced");
           }
           if (task.due === null || (next !== null && next < task.due)) {
             task.due = next;
           }
+          task.dueSetAt = now;
         }
       }
     } finally {

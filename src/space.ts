@@ -45,6 +45,8 @@ import { AgentIdentity, spaceIdLocal } from "./identity.js";
 import { leaseExpiryOf, present } from "./peer.js";
 import type { Peer } from "./peer.js";
 import type { Dict } from "./wire.js";
+import { DueLoop } from "./time.js";
+import type { ReplicaCatchUp, ReplicaState, ReplicaStatus } from "./catchup.js";
 
 // ----------------------------------------------------------------- durations
 
@@ -552,12 +554,58 @@ export class Space {
   private readonly watchers = new Map<number, Watcher>();
   private nextKey = 0;
   private readonly spaceId: string;
+  /** The replica's caught-up state, shared by every Space over this name on the peer (SPEC §7.3). */
+  private readonly catchUp: ReplicaCatchUp;
 
   constructor(readonly peer: Peer, readonly name: string,
               readonly agent: AgentIdentity | null = null, readonly agentName = "typescript") {
     this.spaceId = spaceIdLocal(`${peer.group}/${name}`);
     peer.joinSpace(name);
+    this.catchUp = peer.replicaCatchUp(name);
     install(peer).push(this);
+  }
+
+  // ---------------------------------------------------------------- the caught-up signal (SPEC §7.3)
+
+  /**
+   * Whether this replica has caught up with the group (srad/replica-caught-up.md): `CATCHING_UP` from the opening
+   * until a holder covers it (a matching opening, a pull answered with nothing left, a settled audit, an equal probe
+   * hash), no holder is heard for the lone bound (30 s), or the ceiling (5 min) passes. Sticky, except that a view
+   * empty for two minutes re-arms it when a member enters. Every space of this client is replicated.
+   */
+  replicaState(): ReplicaState {
+    return this.catchUp.state();
+  }
+
+  /** The state with its reason, since when (wall milliseconds), the covering holders and the holders in view. */
+  replicaStatus(): ReplicaStatus {
+    return this.catchUp.status();
+  }
+
+  /**
+   * Runs `listener` once when this replica is caught up: at once, before this returns, when it already is; else right
+   * after the event that turns it. The listener may call back into the space; it must not block. Returns the function
+   * that removes it if it has not run. A listener that throws is logged and dropped.
+   */
+  onCaughtUp(listener: () => void): () => void {
+    return this.catchUp.onCaughtUp(listener);
+  }
+
+  /** Tells `listener` of every transition of {@link replicaState}, re-arms included. Returns its remover. */
+  onReplicaState(listener: (state: ReplicaState) => void): () => void {
+    return this.catchUp.onReplicaState(listener);
+  }
+
+  /**
+   * Resolves true once this replica is caught up, or false when `timeout` (millis, `"5s"`, `"PT5S"`) passes on the
+   * peer's timers first. A timeout is an ordinary outcome (answer "unavailable"); it never rejects.
+   */
+  awaitCaughtUp(timeout: number | string = "30s"): Promise<boolean> {
+    const timers = this.peer.timers;
+    return this.catchUp.awaitCaughtUp(durationMillis(timeout), (fn, millis) => {
+      const handle = timers.setTimeout(fn, millis);
+      return () => timers.clearTimeout(handle);
+    });
   }
 
   private mine(dto: Dict): boolean {
@@ -749,6 +797,7 @@ export class Space {
       if (!template.matches(payload, tags)) {
         continue;
       }
+      this.emitted += 1;
       emit({ kind, entry: { entryId, value: template.decode(payload), tags: { ...tags },
         issuer: String(record["issuer"]), type: String(record["type"]), expiresAtMillis: leaseExpiryOf(dto),
         completed: kind === COMPLETED, taken: kind === TAKEN } });
@@ -803,10 +852,15 @@ export class Space {
     }
   }
 
+  /** Events this space delivered to its watchers. */
+  private emitted = 0;
+
   /**
    * EXPIRED once per present entry whose lease (renewed or not) lapsed; REAPPEARED once per lapsed
    * claim epoch. A lapse every watcher already judged costs a lookup and no decode (HLC round five,
-   * 2026-11-08).
+   * 2026-11-08). Each lapse it raises an event for is reported to the loop as work due at the lapse
+   * ({@link DueLoop.foundOverdue}): on the loop's backstop sweep, a lapse the held deadline did not
+   * cover is a missed wake, which the loop counts; on a due run it counts nothing.
    */
   sweep(): number | null {
     if (this.watchers.size === 0) {
@@ -817,15 +871,22 @@ export class Space {
     const due = (at: number): void => {
       next = next === null ? at : Math.min(next, at);
     };
+    const raised = (at: number, before: number): void => {
+      if (this.emitted > before) {
+        DueLoop.foundOverdue(this.peer.loop.now() + (at - now)); // the lapse on the loop's monotonic base
+      }
+    };
     for (const [entryId, dto] of this.peer.states) {
       if (!this.mine(dto) || !present(dto)) {
         continue;
       }
       const expiry = leaseExpiryOf(dto);
       if (expiry <= now) {
+        const before = this.emitted;
         if (!this.deliver(dto, EXPIRED)) {
           due(now + SWEEP_RETRY_MILLIS); // its payload is still on its way: judged again shortly
         }
+        raised(expiry, before);
         continue;
       }
       due(expiry);
@@ -833,9 +894,11 @@ export class Space {
       if (claim !== undefined) {
         const lapse = Number(claim["expiresAtMillis"] ?? 0);
         if (lapse <= now) {
+          const before = this.emitted;
           if (!this.deliver(dto, REAPPEARED, `${REAPPEARED}:${String(claim["epoch"])}`)) {
             due(now + SWEEP_RETRY_MILLIS);
           }
+          raised(lapse, before);
         } else {
           due(lapse);
         }

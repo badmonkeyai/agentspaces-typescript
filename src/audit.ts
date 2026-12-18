@@ -120,6 +120,13 @@ export interface AuditHost {
   collects?(stream: string, member: string): boolean;
   /** Counts a request the audit refused because the stream is not served to its sender (D29). */
   withheld?(member: string, stream: string): void;
+  /**
+   * Whether this member's replica of a stream catches up (srad/replica-caught-up.md §4, E4): only then does a descent
+   * keep the state it needs to cover it. Absent, nothing catches up.
+   */
+  catchingUp?(stream: string): boolean;
+  /** E4: a partner's descent of a stream settled, so the partner covers this member's replica of it. */
+  covered?(member: string, stream: string): void;
 }
 
 /** One fetch body sent: its partner, its stream and ids, and when it went. */
@@ -156,6 +163,28 @@ class Descent {
   lastMillis = 0;
   /** Answer bodies accepted, the root's included; the partner closes its session at the same bound. */
   exchanges = 0;
+}
+
+/**
+ * A descent's way to a cover (srad/replica-caught-up.md §4, E4), kept only for a stream that catches up, as Java's
+ * `TrieAudit.Settle`: the descent ended with nothing pending, no answer of it was refused for a mismatch, none of its
+ * requests was dropped or capped, every id it found missing was queued, and every such id has since arrived. Then this
+ * replica holds every entry the partner held at the root's time that it lacked, and the partner covers it, once. A
+ * descent that fails one of these can never settle; the next round's root starts a new one.
+ */
+class Settle {
+  /** False once a mismatch, a dropped or capped request, a full queue, or an id the partner left out spoils it. */
+  clean = true;
+  /** Whether the descent ended with nothing pending and nothing in flight. */
+  descended = false;
+  /** The ids the descent found this replica lacks that have not arrived yet. */
+  readonly outstanding = new Set<string>();
+
+  constructor(readonly descent: Descent, public lastMillis: number) {}
+
+  done(): boolean {
+    return this.descended && this.clean && this.outstanding.size === 0;
+  }
 }
 
 /** An entry id this member wants, and where it stands. */
@@ -331,6 +360,8 @@ export class TrieAudit {
   private readonly rotation = new Lru<number>(PARTNERS_MAX);
   private readonly descents = new Lru<Map<string, Descent>>(PARTNERS_MAX);
   private readonly opened = new Lru<Opened>(PARTNERS_MAX);
+  /** Each partner's settling descents by stream (E4); only for streams that catch up. */
+  private readonly settling = new Lru<Map<string, Settle>>(PARTNERS_MAX);
   // The fetch queue. Not bounded by eviction, since an id whose partner were evicted would never be asked again: it
   // holds only members this member fetched from, and a member that leaves the view gives its ids back.
   private readonly wanted = new Map<string, Map<string, Wanted>>();
@@ -552,6 +583,18 @@ export class TrieAudit {
         this.opened.delete(from);
       }
     }
+    for (const [from, settles] of [...this.settling]) {
+      const current = this.descents.get(from);
+      for (const [stream, settle] of [...settles]) {
+        if (settle.descended ? now - settle.lastMillis >= PARKED_MILLIS // an id that never comes: give it up
+          : current?.get(stream) !== settle.descent) { // the descent idled out
+          settles.delete(stream);
+        }
+      }
+      if (settles.size === 0) {
+        this.settling.delete(from);
+      }
+    }
   }
 
   // ---- a body's tree
@@ -715,6 +758,11 @@ export class TrieAudit {
         descent = new Descent();
         byStream.set(stream, descent);
         exchanged = true;
+        if (this.host.catchingUp?.(stream) === true) {
+          this.settling.touch(from, () => new Map()).set(stream, new Settle(descent, now));
+        } else {
+          this.settling.get(from)?.delete(stream);
+        }
       } else {
         const expected = descent?.expected.get(key);
         if (expected === undefined || !descent!.inFlight.has(key)) {
@@ -760,6 +808,8 @@ export class TrieAudit {
       }
     }
     const next: TreeNode[] = [];
+    let dropped = false;
+    let ended = false;
     // Only a body that answered something moves the descent. A body whose every answer was refused (unsolicited, a
     // root no opening is owed) asks nothing: before, it re-sent every request in flight without counting an
     // exchange, so a partner sending such bodies drew up to 256 request nodes per body for ever, past the 64-exchange
@@ -768,7 +818,6 @@ export class TrieAudit {
       // No more can be asked in a descent than its remaining exchanges carry, so a partner listing ever more
       // children that differ cannot make the queue grow without bound.
       const room = Math.max(0, EXCHANGES_MAX - descent.exchanges) * records.TREE_NODES_MAX;
-      let dropped = false;
       for (const child of differs) {
         if (descent.pending.length >= room) {
           dropped = true; // the next round's descent finds what is left
@@ -802,10 +851,40 @@ export class TrieAudit {
       }
       if (descent.pending.length === 0 && descent.inFlight.size === 0) {
         byStream.delete(stream); // nothing left to ask: the stream is done for the round
+        ended = true;
       }
     }
     if (byStream.size === 0) {
       this.descents.delete(from);
+    }
+    const settles = this.settling.get(from);
+    const settle = settles?.get(stream);
+    let settled = false;
+    if (settle !== undefined && settle.descent === descent) {
+      // E4: any refusal of this descent's answers, or a request dropped or capped, spoils it for good
+      if (dropped || refused.includes("fingerprint-mismatch") || refused.includes("shape-mismatch")
+          || refused.includes("descent-capped")) {
+        settle.clean = false;
+      }
+      for (const id of ids) {
+        settle.outstanding.add(id);
+      }
+      if (ended) {
+        settle.descended = true;
+        settle.lastMillis = now;
+      }
+      if (settle.done()) {
+        settles!.delete(stream);
+        settled = true;
+      } else if (!settle.clean) {
+        settles!.delete(stream);
+      }
+      if (settles!.size === 0) {
+        this.settling.delete(from);
+      }
+    }
+    if (settled) {
+      this.host.covered?.(from, stream); // E4
     }
     for (const reason of refused) {
       this.refuse(from, stream, reason);
@@ -838,6 +917,7 @@ export class TrieAudit {
       if (w === undefined) {
         if (byId.size >= WANTED_MAX && !this.evictWaiting(byId)) {
           this.counters.fetchQueueFull += 1; // a later audit names it again
+          this.spoil(partner, stream); // E4: an id never queued never arrives by this descent
           continue;
         }
         w = new Wanted();
@@ -1029,16 +1109,65 @@ export class TrieAudit {
           for (const id of missing) {
             this.requeue(byId.get(id)!, from, now);
           }
+          // E4: the partner left out ids its own audit named, so its set moved since the root
+          const settle = this.settling.get(from)?.get(batch.stream);
+          if (settle !== undefined && missing.some((id) => settle.outstanding.has(id))) {
+            settle.clean = false;
+          }
         }
       }
       if (byId.size === 0) {
         this.wanted.delete(batch.stream);
       }
     }
+    const covers = this.arrived(batch.stream, received, now);
     if (!batch.late) {
       out = this.pump(from, now);
     }
+    for (const partner of covers) {
+      this.host.covered?.(partner, batch.stream); // E4
+    }
     this.send(out);
+  }
+
+  /**
+   * E4: ids of a stream arrived, from whichever member: each settling descent of the stream no longer waits for them.
+   * Answers the partners whose descent settled with them, each once, and forgets every descent that can no longer
+   * settle.
+   */
+  private arrived(stream: string, received: Set<string>, now: number): string[] {
+    const covers: string[] = [];
+    for (const [partner, settles] of [...this.settling]) {
+      const settle = settles.get(stream);
+      if (settle === undefined) {
+        continue;
+      }
+      let moved = false;
+      for (const id of received) {
+        moved = settle.outstanding.delete(id) || moved;
+      }
+      if (moved) {
+        settle.lastMillis = now;
+      }
+      if (settle.done()) {
+        settles.delete(stream);
+        covers.push(partner);
+      } else if (!settle.clean) {
+        settles.delete(stream);
+      }
+      if (settles.size === 0) {
+        this.settling.delete(partner);
+      }
+    }
+    return covers;
+  }
+
+  /** E4: a partner's settling descent of a stream can no longer settle. */
+  private spoil(partner: string, stream: string): void {
+    const settle = this.settling.get(partner)?.get(stream);
+    if (settle !== undefined) {
+      settle.clean = false;
+    }
   }
 
   private requeue(w: Wanted, leftOutBy: string, now: number): void {

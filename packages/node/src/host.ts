@@ -70,6 +70,8 @@ export type ServiceHostOptions = {
 /** Consecutive drifting ticks before the host drops to visitor duties, and the quiet span that restores them. */
 export const DRIFT_TICKS = 3;
 export const DRIFT_FACTOR = 2;
+/** The least gap that counts as a drift, whatever the period (JS-R-06 in time, owner decision of 2026-12-16). */
+export const DRIFT_FLOOR_MILLIS = 1000;
 export const RECOVERY_MILLIS = 60_000;
 /** How often the host runs an anti-entropy round, and re-advertises itself (half its ten-minute lease), by time. */
 export const ANTI_ENTROPY_MILLIS = 10_000;
@@ -132,6 +134,7 @@ export class ServiceHost {
       this.lastTickAt = this.peer.monotonic(); // the cadence is judged from here: the idle host's long sleeps were no drift
     }
     if (this.started) {
+      this.asked = true;
       this.peer.loop.wake(HOST_TASK); // a duty ticks at the host's period from now on
     }
   }
@@ -152,6 +155,9 @@ export class ServiceHost {
     }
     for (const space of this.spaces) {
       this.peer.pullSpace(space);
+      // each space the host serves has its caught-up state, as a Java member's replicated space has, so its
+      // space.catching hint names what it truly still catches up (srad/replica-caught-up.md §3.5, step 2)
+      this.peer.replicaCatchUp(space);
     }
     if (this.seeds.length > 0) {
       await this.peer.connectAny(this.seeds);
@@ -170,7 +176,10 @@ export class ServiceHost {
     // voter, whose heartbeat is its base period) runs every tickMillis, as Java's ordered-log nodes are a registered
     // exception to the idle-wake goal.
     this.peer.loop.add(HOST_TASK, (now) => this.runDue(now));
-    this.unhookMembers = this.peer.onMembersChanged(() => this.peer.loop.wake(HOST_TASK));
+    this.unhookMembers = this.peer.onMembersChanged(() => {
+      this.asked = true;
+      this.peer.loop.wake(HOST_TASK);
+    });
     if (this.signals) {
       process.once("SIGTERM", this.signalHandler);
       process.once("SIGINT", this.signalHandler);
@@ -215,8 +224,37 @@ export class ServiceHost {
     }
   }
 
-  /** One run on the loop: the host's tick (never two at once), then its next deadline. */
+  /** Whether a wake (a duty added, the view changed) asked for the next run. */
+  private asked = false;
+  /** The deadline the last full run returned (monotonic), or null before the first. */
+  private dueAt: number | null = null;
+
+  /**
+   * One run on the loop: the host's tick (never two at once), then its next deadline. A run neither due nor asked (the
+   * loop's backstop sweep, srad/agentspaces-pdt.md §10.3c; a wall step) does the housekeeping alone, which judges its
+   * own clocks, and ticks no duty: a sweep must not add a Raft tick or a cadence sample.
+   */
   private runDue(now: number): number | null {
+    const dueAt = this.dueAt;
+    if (!this.asked && dueAt !== null && now < dueAt) {
+      this.housekeeping();
+      return this.duties.length > 0 ? dueAt : Math.min(dueAt, this.idleDue(now));
+    }
+    this.asked = false;
+    const next = this.fullRun(now);
+    this.dueAt = next;
+    return next;
+  }
+
+  /** The deadline of a host with no duty: the next anti-entropy round, advertisement, or member lapse. */
+  private idleDue(now: number): number {
+    const expiry = this.peer.nextMemberExpiry();
+    const lapse = expiry === null ? Number.POSITIVE_INFINITY
+      : now + Math.max(this.tickMillis, expiry - this.peer.now() + 1);
+    return Math.min(this.nextAntiEntropyAt, this.nextIntroduceAt, lapse);
+  }
+
+  private fullRun(now: number): number | null {
     if (this.inFlight === null) {
       this.inFlight = this.tick().finally(() => { this.inFlight = null; });
     } else {
@@ -228,26 +266,37 @@ export class ServiceHost {
     if (this.duties.length > 0) {
       return now + this.tickMillis;
     }
-    const expiry = this.peer.nextMemberExpiry();
-    const lapse = expiry === null ? Number.POSITIVE_INFINITY
-      : now + Math.max(this.tickMillis, expiry - this.peer.now() + 1);
-    return Math.min(this.nextAntiEntropyAt, this.nextIntroduceAt, lapse);
+    return this.idleDue(now);
   }
 
   /**
-   * JS-R-06: a tick later than twice the period, three times running, drops the host to visitor
-   * duties (voters and keepers release their roles); sixty seconds without a drift restores them.
+   * The gap between two ticks beyond which a tick counts as a drift: twice the period, never less than
+   * {@link DRIFT_FLOOR_MILLIS} (JS-R-06 in time, owner decision of 2026-12-16).
+   */
+  get driftThresholdMillis(): number {
+    return Math.max(DRIFT_FACTOR * this.tickMillis, DRIFT_FLOOR_MILLIS);
+  }
+
+  /**
+   * JS-R-06, stated in time (owner decision of 2026-12-16): three consecutive tick gaps each longer than
+   * max(2 x the period, 1000 ms) drop the host to visitor duties (voters and keepers release their roles,
+   * a Raft member is suspended); sixty seconds without a drift restores them. The one-second floor is why
+   * a fast host is no longer judged by its period alone: at a 50 ms tick, twice the period is 100 ms, and
+   * the sub-second scheduling stalls of a busy machine demoted a healthy host for a minute (README 3's two
+   * voters, 2026-12-14). A process that truly stalls, a second or more three ticks running, is still
+   * caught. At a period of 500 ms or more the rule is unchanged.
    */
   observeCadence(now: number): void {
     const gap = now - this.lastTickAt;
     this.lastTickAt = now;
-    if (this.ticks > 0 && gap > DRIFT_FACTOR * this.tickMillis) {
+    if (this.ticks > 0 && gap > this.driftThresholdMillis) {
       this.drifts += 1;
       this.consecutiveDrifts += 1;
       this.lastDriftAt = now;
       if (this.consecutiveDrifts >= DRIFT_TICKS && this.residency !== "visitor") {
         this.residency = "visitor";
-        this.log(`tick drifted ${this.consecutiveDrifts} times (last gap ${gap} ms over a ${this.tickMillis} ms period): `
+        this.log(`tick drifted ${this.consecutiveDrifts} times (last gap ${gap} ms over a ${this.tickMillis} ms period, `
+          + `threshold ${this.driftThresholdMillis} ms): `
           + "dropping to visitor duties");
         for (const duty of this.duties) {
           duty.suspend();

@@ -24,7 +24,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { Identity, VirtualTime, Watchdog } from "@agentspaces/client";
-import { ANTI_ENTROPY_MILLIS, ServiceHost } from "../src/host.js";
+import { ANTI_ENTROPY_MILLIS, DRIFT_FLOOR_MILLIS, ServiceHost } from "../src/host.js";
 
 const GROUP = "zHostLoop";
 
@@ -94,5 +94,93 @@ test("the cadence rule reads the monotonic clock: wall steps are no drift and do
     time.stepWall(-3_600_000);
     await time.advanceAsync(70_000, 100);
     assert.equal(host.residency, "service", "recovered after 60 s on time, whatever the wall did");
+    await host.stop();
+  });
+
+// ------------------------------------------------------------- JS-R-06 in time: the one-second floor (2026-12-16)
+
+/** A started host at `tickMillis` on virtual time carrying one duty; the instants its duty was suspended. */
+async function dutyHost(time: VirtualTime, tickMillis: number): Promise<{ host: ServiceHost; suspended: number[] }> {
+  const host = new ServiceHost(Identity.generate(), GROUP, { tickMillis, log: null, clock: time.wall });
+  host.peer.timers = time;
+  host.peer.watchdog = new Watchdog(time);
+  const peer = host.peer as unknown as { antiEntropyRound(): string | null; introduce(): void };
+  peer.antiEntropyRound = () => null;
+  peer.introduce = () => undefined;
+  const suspended: number[] = [];
+  host.addDuty({ tick: () => undefined, suspend: () => suspended.push(time.now()), resume: () => undefined });
+  await host.start();
+  await time.advanceAsync(5 * tickMillis, Math.max(1, tickMillis / 5)); // on time: the cadence is established
+  return { host, suspended };
+}
+
+/** Makes the host's next ticks come `gaps` ms after the one before, each: the runtime stalls before each tick. */
+async function stall(time: VirtualTime, tickMillis: number, gaps: number[]): Promise<void> {
+  for (const gap of gaps) {
+    await time.advanceAsync(tickMillis - 1, Math.max(1, tickMillis / 5)); // to just before the next tick
+    time.freeze(gap - tickMillis + 1); // no timer runs: the tick is overdue when the runtime comes back
+    await time.advanceAsync(0, 1);
+  }
+}
+
+test("JS-R-06 in time: at a 50 ms tick, three gaps of 200 to 900 ms do not demote the host", async () => {
+  // Proves the one-second floor: twice a 50 ms period is 100 ms, which every sub-second stall of a busy machine passed,
+  // so three such gaps running demoted a healthy host for a minute (README 3's voters, 2026-12-14). Now a gap counts
+  // only beyond max(2 x period, 1 s): the host keeps its residency and its duty, and counts no drift.
+  const time = new VirtualTime();
+  const { host, suspended } = await dutyHost(time, 50);
+  await stall(time, 50, [200, 500, 900]);
+  assert.equal(host.drifts, 0, "no gap under a second is a drift");
+  assert.equal(host.residency, "service");
+  assert.deepEqual(suspended, []);
+  assert.equal(host.driftThresholdMillis, DRIFT_FLOOR_MILLIS);
+  await host.stop();
+});
+
+test("JS-R-06 in time: at a 50 ms tick, three gaps over 1000 ms demote the host, and three of exactly 1000 ms do not",
+  async () => {
+    // Proves a truly stalled process is still caught: three ticks running more than a second apart drop the host to
+    // visitor duties and suspend its duty, whatever its short period; a gap of exactly the floor is not over it.
+    const time = new VirtualTime();
+    const { host, suspended } = await dutyHost(time, 50);
+    await stall(time, 50, [1000, 1000, 1000]);
+    assert.equal(host.drifts, 0, "exactly the floor is no drift");
+    assert.equal(host.residency, "service");
+    await stall(time, 50, [1001, 1200, 1500]);
+    assert.equal(host.drifts, 3);
+    assert.equal(host.residency, "visitor");
+    assert.equal(suspended.length, 1, "the duty was suspended once");
+    await host.stop();
+  });
+
+test("JS-R-06 in time: at a 1000 ms tick the threshold is twice the period, 2000 ms", async () => {
+  // Proves the floor leaves a slow host's rule as it was: max(2 x 1000 ms, 1000 ms) = 2000 ms, so gaps of 1999 ms do not
+  // count and gaps of 2001 ms three times running demote.
+  const time = new VirtualTime();
+  const { host, suspended } = await dutyHost(time, 1000);
+  assert.equal(host.driftThresholdMillis, 2000);
+  await stall(time, 1000, [1999, 1999, 1999]);
+  assert.equal(host.drifts, 0);
+  assert.equal(host.residency, "service");
+  await stall(time, 1000, [2001, 2001, 2001]);
+  assert.equal(host.drifts, 3);
+  assert.equal(host.residency, "visitor");
+  assert.equal(suspended.length, 1);
+  await host.stop();
+});
+
+test("each space a host serves has its caught-up state, so its space.catching hint is judged (caught-up step 2)",
+  async () => {
+    const time = new VirtualTime();
+    const host = new ServiceHost(Identity.generate(), GROUP, { tickMillis: 1000, log: null, clock: time.wall,
+      spaces: ["tasks"] });
+    host.peer.timers = time;
+    host.peer.watchdog = new Watchdog(time);
+    await host.start();
+    assert.equal(host.peer.catchingUp(), true, "the hosted space opened catching up");
+    assert.equal(host.peer.replicaCatchUp("tasks").state(), "CATCHING_UP");
+    await time.advanceAsync(30_000, 1_000);
+    assert.equal(host.peer.replicaCatchUp("tasks").status().reason, "ALONE");
+    assert.equal(host.peer.standingChanges, 1, "space.catching went from '*' to absent");
     await host.stop();
   });

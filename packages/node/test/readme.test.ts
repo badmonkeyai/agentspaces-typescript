@@ -27,10 +27,11 @@
  */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { Binder, Identity, Peer, Seed, Space, Template, agent, capabilities, entry, orderedTake, parseSeed, spaceTake }
-  from "@agentspaces/client";
+import { Binder, Identity, Peer, Seed, Space, Template, VirtualTime, Watchdog, agent, capabilities, entry, orderedTake,
+  parseSeed, spaceTake } from "@agentspaces/client";
 import { OrderedLogHost } from "@agentspaces/ordered";
 import { ServiceHost } from "../src/host.js";
 
@@ -92,7 +93,7 @@ function tracking(): { closeAll(): Promise<void>; failed(error: unknown): never 
     for (const host of hosts) {
       const p = host.peer;
       lines.push(`host ${short(p.identity.peerId)}: members ${p.members.size}, linked ${p.linkedMembers().length}, `
-        + `states ${p.states.size}, claims ${p.claims.size}`);
+        + `states ${p.states.size}, claims ${p.claims.size}, residency ${host.residency}, drifts ${host.drifts}`);
     }
     for (const { host, duty } of duties) {
       const d = duty as { raft?: { [k: string]: any }; claimsInstalled?: number; commandsDropped?: number };
@@ -238,9 +239,10 @@ test("README 3: two clerks confirm every order exactly once through an ordered l
     const members = identities.map((i) => i.peerId);
     const voters: ServiceHost[] = [];
     for (const [i, identity] of identities.entries()) {
-      const host = new ServiceHost(identity, GROUP, { tickMillis: 50, spaces: ["orders", "receipts"], log: null,
+      // a voter ticks at 250 ms, the Raft heartbeat
+      const host = new ServiceHost(identity, GROUP, { tickMillis: 250, spaces: ["orders", "receipts"], log: null,
         listeners: [{ scheme: "tcp", bind: "127.0.0.1:0" }], seeds: i === 0 ? [] : [seedOf(voters[0])] });
-      const log = new OrderedLogHost(host.peer, "orders", members, { residency: "service", tickMillis: 50 });
+      const log = new OrderedLogHost(host.peer, "orders", members, { residency: "service", tickMillis: 250 });
       await log.ready();
       host.addDuty(log);                                               // the voter ticks with its host
       await host.start();
@@ -272,4 +274,51 @@ test("README 3: two clerks confirm every order exactly once through an ordered l
   } finally {
     await opened.closeAll();
   }
+});
+
+/** The `tickMillis` values of a snippet between `// readme: begin <name>` and `// readme: end <name>` in `text`. */
+function snippetTicks(text: string, name: string): number[] {
+  const begin = text.indexOf(`// readme: begin ${name}`);
+  const end = text.indexOf(`// readme: end ${name}`, begin);
+  const snippet = begin >= 0 && end > begin ? text.slice(begin, end) : text;
+  return [...snippet.matchAll(/tickMillis: (\d+)/g)].map((m) => Number(m[1]));
+}
+
+test("README 3's voters keep their duty through the scheduling stalls of a loaded machine (JS-R-06)", async () => {
+  // Proves the cause of README 3's flake is gone: its two voters are a two-of-two Raft log, so a voter that drops to
+  // visitor duties (JS-R-06: three ticks running more than twice the period apart) stops the log for the 60 s
+  // recovery, past the test's 30 s wait. At the 50 ms cadence the README used, the stalls recorded on a loaded run
+  // (ticks 61, 85, 199, 202 and 113 ms late; gaps of 111 to 252 ms) dropped both voters. At the reference 250 ms
+  // cadence (SPEC §8's heartbeat) the same stalls are inside twice the period; since JS-R-06 took its one-second floor
+  // (2026-12-16) they no longer count at either cadence, and this test guards both. The cadence is read from the README 3
+  // snippet in this file and in docs/how-to-use-ai.md, so the test follows what the README tells a reader to run.
+  // Virtual time: no socket, no sleep.
+  const source = readFileSync(new URL("../../test/readme.test.ts", import.meta.url), "utf8");
+  const doc = readFileSync(new URL("../../../../docs/how-to-use-ai.md", import.meta.url), "utf8");
+  const ticks = snippetTicks(source, "ordered");
+  assert.equal(ticks.length, 2, "the host's and the log's cadence");
+  const docOrdered = doc.slice(doc.indexOf("// two Node voters: a log needs a majority"));
+  assert.deepEqual(snippetTicks(docOrdered.slice(0, docOrdered.indexOf("const clerks")), "ordered"), ticks,
+    "the document shows the cadence the test runs");
+  const tickMillis = ticks[0]!;
+  const time = new VirtualTime();
+  const host = new ServiceHost(Identity.generate(), GROUP, { tickMillis, log: null, clock: time.wall });
+  host.peer.timers = time;
+  host.peer.watchdog = new Watchdog(time);
+  const peer = host.peer as unknown as { antiEntropyRound(): string | null; introduce(): void };
+  peer.antiEntropyRound = () => null;
+  peer.introduce = () => undefined;
+  const suspended: number[] = [];
+  host.addDuty({ tick: () => undefined, suspend: () => suspended.push(time.now()), resume: () => undefined });
+  await host.start();
+  await time.advanceAsync(2_000, 10); // on time: no drift
+  for (const late of [61, 85, 199, 202, 113]) {
+    await time.advanceAsync(tickMillis - 1, 10); // to just before the next tick
+    time.freeze(late + 1); // the runtime stalls: the tick runs `late` ms past its deadline
+    await time.advanceAsync(0, 10);
+  }
+  await time.advanceAsync(2_000, 10);
+  assert.equal(host.residency, "service", `drifts ${host.drifts} at a ${tickMillis} ms cadence`);
+  assert.deepEqual(suspended, [], "the voter kept its duty");
+  await host.stop();
 });

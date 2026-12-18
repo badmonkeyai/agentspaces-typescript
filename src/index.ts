@@ -71,6 +71,11 @@ import * as audit from "./audit.js";
 export { audit };
 import * as horizon from "./horizon.js";
 export { horizon };
+// The caught-up signal (SPEC §7.3, srad/replica-caught-up.md): the pure rule and its states; the API is on Space.
+import * as catchup from "./catchup.js";
+export { catchup };
+export { CATCH_UP_TASK } from "./peer.js";
+export type { CaughtUpSettings, CoverKind, ReplicaReason, ReplicaState, ReplicaStatus } from "./catchup.js";
 import * as social from "./social.js";
 export { social };
 import * as beacon from "./beacon.js";

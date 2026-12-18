@@ -398,16 +398,21 @@ export class RaftLog {
     }
     this.votesGranted.add(from);
     if (this.votesGranted.size > this.members.length / 2) {
-      this.role = "LEADER";
-      this.leaderHint = this.self;
-      for (const member of this.members) {
-        this.nextIndex.set(member, this.log.length + 1);
-        this.matchIndex.set(member, 0);
-      }
-      this.matchIndex.set(this.self, this.log.length);
-      this.advertised = null;
-      this.heartbeat();
+      this.becomeLeader();
     }
+  }
+
+  /** A candidate holding a majority of votes takes the lead: indexes reset, appends sent (Java's becomeLeaderLocked). */
+  private becomeLeader(): void {
+    this.role = "LEADER";
+    this.leaderHint = this.self;
+    for (const member of this.members) {
+      this.nextIndex.set(member, this.log.length + 1);
+      this.matchIndex.set(member, 0);
+    }
+    this.matchIndex.set(this.self, this.log.length);
+    this.advertised = null;
+    this.heartbeat();
   }
 
   private async onAppendEntries(from: string, append: Dict): Promise<void> {
@@ -487,6 +492,12 @@ export class RaftLog {
     this.electionElapsed = 0;
     this.electionTimeout = this.newElectionTimeout();
     await this.saveTermVoteDurably(); // the candidacy is durable before any request leaves
+    // A candidate whose own vote is already a majority (a one-member log) wins at once: no reply will ever arrive
+    // to count, and without this it would stand for election every timeout and never lead.
+    if (this.votesGranted.size > this.members.length / 2) {
+      this.becomeLeader();
+      return;
+    }
     const request = frame("requestVote", { term: this.term, candidate: this.self, lastLogIndex: this.log.length,
       lastLogTerm: this.lastLogTerm() });
     for (const member of this.members) {

@@ -175,6 +175,132 @@ test("due work: a wall step asks every task again, and the watchdog re-arms a lo
   loop.stop();
 });
 
+// ------------------------------------------------------------------- the backstop sweep (Java's NodeLoop, EL-Q-REL-03)
+
+test("the backstop sweep runs a task whose wake was dropped, and counts the find in backstopFound", () => {
+  // Proves the sweep catches a missed wake and makes it visible: a change neither task was woken for is done by the
+  // sweep one backstop after the loop started, and counted once per task, whether the task reports the overdue work
+  // (foundOverdue) or returns a deadline earlier than the one the loop held.
+  const time = new VirtualTime();
+  const loop = new DueLoop(time, { wall: time.wall });
+  let pending = 0;
+  let done = 0;
+  let sooner = false;
+  loop.add("reports", (now) => {
+    if (pending > 0) {
+      DueLoop.foundOverdue(now); // work of its own, due now, that no wake announced
+      done += pending;
+      pending = 0;
+    }
+    return now + 10 * MINUTE;
+  }, time.now() + 10 * MINUTE);
+  loop.add("sooner", (now) => (sooner ? now + 5_000 : now + 10 * MINUTE), time.now() + 10 * MINUTE);
+  time.advance(1_000);
+  pending = 1; // the change: its wake is dropped
+  sooner = true; // and a deadline that moved earlier with no reschedule
+  time.advance(loop.backstopMillis - 1_001);
+  assert.equal(done, 0, "nothing runs it before the sweep");
+  time.advance(1);
+  assert.equal(done, 1, "the sweep ran it");
+  const health = loop.health();
+  assert.deepEqual(health.backstopFound, { reports: 1, sooner: 1 });
+  assert.equal(health.backstopRuns, 1);
+  loop.stop();
+});
+
+test("the backstop sweep does not count a deadline that simply came, nor one that only slewed", () => {
+  // Proves the rule that tells lateness from a deadline: a task due at the sweep's own instant ran because it was due,
+  // and a wall deadline that converts up to a 2,000th of its hold earlier (here 20 ms after 60 s, within the 1 ms plus
+  // 30 ms slack) is no find; one that comes 45 ms earlier is.
+  const time = new VirtualTime();
+  const loop = new DueLoop(time, { wall: time.wall });
+  const sweepAt = time.now() + loop.backstopMillis;
+  const ran: string[] = [];
+  loop.add("came", (now) => {
+    ran.push("came");
+    DueLoop.foundOverdue(now); // its work was due now: the deadline the loop held
+    return now + 10 * MINUTE;
+  }, sweepAt);
+  loop.add("slewed", (now) => {
+    ran.push("slewed");
+    DueLoop.foundOverdue(sweepAt + 30 - 20); // the same wall instant, 20 ms earlier on the monotonic base
+    return now + 10 * MINUTE;
+  }, sweepAt + 30);
+  loop.add("late", (now) => {
+    ran.push("late");
+    DueLoop.foundOverdue(sweepAt + 50 - 45); // 45 ms before the held deadline: beyond the slack, a find
+    return now + 10 * MINUTE;
+  }, sweepAt + 50);
+  time.advance(loop.backstopMillis);
+  assert.deepEqual(ran.sort(), ["came", "late", "slewed"], "the sweep ran all three");
+  assert.deepEqual(loop.health().backstopFound, { late: 1 });
+  loop.stop();
+});
+
+test("an idle task does nothing on a backstop sweep: it runs, judges itself, and nothing is counted", () => {
+  // Proves DW-1 under the sweep: every backstop the loop runs an idle task whose deadline is far off; the task finds
+  // nothing due, does nothing, returns the same deadline, and the sweep counts no find.
+  const time = new VirtualTime();
+  const loop = new DueLoop(time, { wall: time.wall });
+  const deadline = time.now() + 30 * MINUTE;
+  let runs = 0;
+  let work = 0;
+  loop.add("idle", (now) => {
+    runs += 1;
+    if (now >= deadline) {
+      work += 1;
+    }
+    return deadline;
+  }, deadline);
+  time.advance(5 * MINUTE);
+  assert.equal(runs, 5, "one sweep a backstop");
+  assert.equal(work, 0);
+  assert.deepEqual(loop.health().backstopFound, {});
+  assert.equal(loop.health().backstopRuns, 5);
+  loop.stop();
+});
+
+test("a peer's own tasks do nothing on the backstop sweep: the self-advertisement keeps its 60 s period", async () => {
+  // Proves the peer's tasks hold DW-1 under the sweep: with a dialed link (seed link, self-advertisement), a watched
+  // space (space sweep) and a written entry (collector), the sweep runs every task each backstop, yet the
+  // self-advertisement is re-issued only 60 s after the link came up and every 60 s after, never at a sweep; no seed is
+  // PINGed; and no task reports a missed wake.
+  const net = new MemoryNetwork();
+  const far: FrameChannel[] = [];
+  await net.listen("seed:1", (channel) => { far.push(channel); });
+  const time = new VirtualTime(Date.now());
+  const a = new ViaPeer(time);
+  a.registerDialer(net.dialer());
+  const step = async (millis: number): Promise<void> => {
+    for (let left = millis; left > 0; left -= 10_000) {
+      time.advance(Math.min(10_000, left));
+      far[0]?.send(new Uint8Array([0xa0])); // the seed still writes: the dead-seed rule keeps the link
+      await settle(4);
+    }
+  };
+  try {
+    const space = new Space(a, "jobs"); // the loop starts here: its first sweep is one backstop on
+    space.watch(new Template(LoopTask), () => undefined);
+    space.write(new LoopTask(1), 30 * MINUTE);
+    time.advance(20_000);
+    await a.connectAny([{ host: "seed", port: 1, scheme: "mem" }]); // the link 20 s in: its refreshes fall off the sweeps
+    await settle(4);
+    await step(45_000); // 65 s in: the first sweep (at 60 s) has run every task
+    assert.equal(a.loop.health().backstopRuns, 1);
+    assert.equal(a.selfAdRefreshes, 0, "the sweep re-issued nothing: the refresh is due 60 s after the link");
+    await step(20_000); // 85 s in: past the refresh at 80 s
+    assert.equal(a.selfAdRefreshes, 1);
+    await step(4 * MINUTE);
+    const health = a.loop.health();
+    assert.ok(health.backstopRuns >= 5, `${health.backstopRuns} sweeps`);
+    assert.equal(a.selfAdRefreshes, 5, "once a minute from the link, not once more per sweep");
+    assert.equal(a.seedPings, 0);
+    assert.deepEqual(health.backstopFound, {});
+  } finally {
+    a.close();
+  }
+});
+
 // ------------------------------------------------------------------------------------------ the space sweep as due work
 
 /** A peer on virtual time whose sends are captured. */
@@ -236,7 +362,9 @@ test("tombstone collection is due work: a withdrawal goes at its horizon, and th
     time.advance(2 * MINUTE);
     assert.equal(peer.states.has(id), false, "collected at its horizon");
     const runs = peer.loop.health().runs - runsBefore;
-    assert.ok(runs < 30, `${runs} loop runs until the horizon (a 1 s ticker ran about 700)`);
+    // One run is the space's caught-up rule turning ALONE at its lone bound (30 s; srad/replica-caught-up.md §2.5), and
+    // one is the space.catching change that turn makes (step 2, §3.5).
+    assert.ok(runs < 32, `${runs} loop runs until the horizon (a 1 s ticker ran about 700)`);
     peer.close();
   });
 

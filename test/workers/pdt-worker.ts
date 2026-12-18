@@ -45,8 +45,7 @@ async function main(): Promise<number> {
   const content = new Content(new Pipes(peer), new Space(peer, "content"), new MemoryStore(), { pieceSize: 64 * 1024 });
   content.run(100);
   const keys = keyBase64 ? pdt.ContentKeys.of(fromBase64(keyBase64)) : null;
-  const engine = new pdt.Pdt(peer, { content, keys });
-  engine.run(100);
+  const engine = new pdt.Pdt(peer, { content, keys }); // schedules itself on the peer's loop (srad/agentspaces-pdt.md §10.3c)
   await sleep(1000);
   peer.pullSpace("content");
   peer.pullSpace(spaceName!);

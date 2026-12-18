@@ -17,7 +17,10 @@
 /**
  * An in-memory fleet of PDT facades for the tests (srad/agentspaces-pdt.md groups X and R; PDT 2 phase 7 shares it
  * with the level-2 tests): peers that hand each frame to the others in process, each with a content swarm, a tree
- * exchange, and a Pdt facade; `run` ticks every member and waits for every queued frame.
+ * exchange, and a Pdt facade. Each facade schedules itself on its peer's loop (§10.3c); `run` adds direct runs
+ * (`Pdt.tick`) of every member and waits for every queued frame, for the tests that drive the fleet by hand. Given a
+ * `VirtualTime`, the members run on it (wall clock, monotonic clock and timers), so a test advances the time and the
+ * loops alone do the work, with no tick and no sleep.
  */
 
 import { Content, MemoryStore, Pipes } from "../src/capabilities/index.js";
@@ -25,6 +28,7 @@ import { Identity } from "../src/identity.js";
 import { Peer } from "../src/peer.js";
 import * as pdt from "../src/pdt/index.js";
 import { Space } from "../src/space.js";
+import { VirtualTime, Watchdog } from "../src/time.js";
 import * as wire from "../src/wire.js";
 import type { Dict } from "../src/wire.js";
 import "../src/node/index.js";
@@ -59,8 +63,12 @@ export class Network {
 }
 
 export class NetPeer extends Peer {
-  constructor(readonly network: Network) {
-    super(Identity.generate(), GROUP);
+  constructor(readonly network: Network, time: VirtualTime | null = null) {
+    super(Identity.generate(), GROUP, time?.wall);
+    if (time !== null) {
+      this.timers = time; // before the first Space, which makes the loop on the timers installed then
+      this.watchdog = new Watchdog(time);
+    }
     network.peers.set(this.identity.peerId, this);
     const self = this as unknown as Internals;
     self.send = (kind: string, body: Uint8Array, to: string | null = null) => {
@@ -84,8 +92,8 @@ export class NetPeer extends Peer {
 
 export type Node = { peer: NetPeer; space: Space; content: Content; pdt: pdt.Pdt };
 
-export function node(network: Network, options: pdt.PdtOptions = {}): Node {
-  const peer = new NetPeer(network);
+export function node(network: Network, options: pdt.PdtOptions = {}, time: VirtualTime | null = null): Node {
+  const peer = new NetPeer(network, time);
   const space = new Space(peer, "content");
   let seed = 7;
   const random = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
@@ -94,14 +102,14 @@ export function node(network: Network, options: pdt.PdtOptions = {}): Node {
   return { peer, space, content, pdt: p };
 }
 
-export function fleet(n: number, options: pdt.PdtOptions = {}): Node[] {
-  return fleetOf(Array.from({ length: n }, () => options));
+export function fleet(n: number, options: pdt.PdtOptions = {}, time: VirtualTime | null = null): Node[] {
+  return fleetOf(Array.from({ length: n }, () => options), time);
 }
 
 /** A fleet of one member per options, every member introduced and its advertisement in every cache. */
-export function fleetOf(each: pdt.PdtOptions[]): Node[] {
+export function fleetOf(each: pdt.PdtOptions[], time: VirtualTime | null = null): Node[] {
   const network = new Network();
-  const nodes = each.map((options) => node(network, options));
+  const nodes = each.map((options) => node(network, options, time));
   for (const { peer } of nodes) {
     peer.introduce();
   }

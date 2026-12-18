@@ -51,6 +51,8 @@ import type { RefKindName, RefOptions } from "./refs.js";
 import type { PushConfig } from "./push.js";
 import { NodeStore, NodeUnavailableError } from "./store.js";
 import { Ctx, readPayload } from "./values.js";
+import { DueLoop } from "../time.js";
+import type { Watchdog } from "../time.js";
 import * as tree from "./tree.js";
 import { ContentKeys, TreeExchange } from "./tree.js";
 
@@ -121,14 +123,71 @@ const MAX_WINDOW_ROUNDS = 32;
 /** The ref space a facade opens when built, unless `space` names another: the Micronaut host's default. */
 export const DEFAULT_REF_SPACE = "refs";
 
-/** The facade: one per peer, attached as `peer.pdt`. */
+/** The name of a facade's task on its peer's loop; a second facade on the same peer takes `pdt-2`, and so on. */
+export const PDT_TASK = "pdt";
+
+/** A run that leaves work due now runs again no sooner than this (Java's NodeLoop.MIN_RERUN_NANOS, a spin guard). */
+const MIN_RERUN_MILLIS = 1;
+
+/** What the facade's task on the loop did (srad/agentspaces-pdt.md §10.3c); for tests and operators. */
+export interface PdtLoopStats {
+  /** Runs of the task on the loop: each wake, deadline, and backstop sweep. */
+  runs: number;
+  /** Wakes asked for by a change (an event of the ref space, a fetch's end, a push bundle, an own head, new work). */
+  wakes: number;
+  /** Runs in which at least one ref was due and ticked (Java's `Pdt.dueTicks`). */
+  dueRuns: number;
+  /** Runs in which the tree exchange was due and ticked. */
+  exchangeRuns: number;
+  /**
+   * Runs that neither a wake nor the held deadline brought (the loop's backstop sweep, a wall step, a re-arm), on which
+   * the facade looked for work no wake announced ({@link Refs.sweep}). What it found is counted by the loop, under this
+   * facade's task in `peer.loop.health().backstopFound`.
+   */
+  looks: number;
+  /** Direct runs through {@link Pdt.tick}. */
+  directRuns: number;
+}
+
+/**
+ * The facade: one per peer, attached as `peer.pdt`.
+ *
+ * **Scheduling (event-driven, srad/agentspaces-pdt.md §10.3c; Java's `Pdt.joinLoop` and `Pdt.runDue`).** The facade
+ * joins its peer's loop ({@link Peer.loop}, the {@link DueLoop} the peer's own due work runs on) as one task when it is
+ * built; nothing calls it on an interval and there is no `run()`. Each run of the task does only the work that is due:
+ * the tree exchange's tick when {@link TreeExchange.nextDue} has come, and the tick of each ref {@link Refs.nextDue}
+ * says is due; it then returns the next deadline, the earlier of the two, and the loop sleeps until then. A change to
+ * the ref space (every event of a ref's space watch), a fetch that ends, a push bundle, this writer's own head, a read
+ * that moved a ref's heads, and new exchange work (a fetch, a reconciliation, a challenge, a holding) wake the task at
+ * once. A writer's superseded own version is cancelled by the run its grace deadline brings, with no call from outside.
+ *
+ * The loop's backstop sweep ({@link DueLoop}, as Java's NodeLoop) runs the task once a backstop period whatever its
+ * deadline. A run that neither a wake nor the held deadline brought looks for work no wake announced ({@link
+ * Refs.sweep}: live entries that changed, fetches that ended), and the facade reports every piece of due work it does
+ * through {@link DueLoop.foundOverdue}, as Java's `runDue` does; the loop counts a find only on a run the sweep alone
+ * brought, in `peer.loop.health().backstopFound[task]`, so a missed wake is visible, not silent. The task's deadline is
+ * not capped: the sweep reaches it anyway. The loop itself is watched by the peer's {@link Watchdog}.
+ *
+ * {@link tick} is no longer a "call me periodically" API: it is the direct run, every step at once, due or not, for
+ * tests on virtual time and hand-driven fleets, as Java keeps `tick()` for `runtime.directRun()`.
+ */
 export class Pdt {
   readonly store: NodeStore;
   readonly exchange: TreeExchange | null;
   readonly refs: Refs;
   readonly config: RefsConfig;
   private readonly spaces = new Map<string, Space>();
-  private ticking: { stop(): void } | null = null;
+  /** This facade's task name on the peer's loop. */
+  readonly task: string;
+  private readonly loopStats: PdtLoopStats = { runs: 0, wakes: 0, dueRuns: 0, exchangeRuns: 0, looks: 0, directRuns: 0 };
+  /** Whether a wake asked for the next run (the first run counts as asked). */
+  private woken = true;
+  /** Whether the task is running: a change inside the run is read by the deadline the run returns, so it wakes nothing. */
+  private running = false;
+  /** The deadline the last run returned, on the wall clock; null for none. */
+  private heldDue: number | null = null;
+  private stopped = false;
+  private readonly unlisten: () => void;
 
   constructor(readonly peer: Peer, options: PdtOptions = {}) {
     this.store = options.store ?? NodeStore.inMemory();
@@ -153,8 +212,21 @@ export class Pdt {
       push: options.push === undefined || options.push === false ? null
         : { ...push.DEFAULT_PUSH, ...(options.push === true ? {} : options.push) } };
     this.refs = new Refs(peer, this.store, this.exchange, this.config);
+    this.unlisten = this.refs.onChange(() => this.wake());
+    if (this.exchange !== null) {
+      this.exchange.onWork = () => this.wake();
+    }
     peer.pdt = this;
     this.space(options.space ?? DEFAULT_REF_SPACE);
+    // Joins the peer's loop as one task, first run at once (Java's joinLoop): from here on the task runs on its
+    // deadlines and on wakes, never on an interval.
+    const loop = peer.loop;
+    let task = PDT_TASK;
+    for (let n = 2; loop.has(task); n++) {
+      task = `${PDT_TASK}-${n}`;
+    }
+    this.task = task;
+    loop.add(task, (nowMono) => this.runDue(nowMono), loop.now());
   }
 
   /**
@@ -195,15 +267,104 @@ export class Pdt {
     this.exchange?.advertise();
   }
 
-  run(intervalMillis = 250): void {
-    if (this.ticking === null) {
-      this.ticking = this.peer.every(intervalMillis, () => this.tick());
+  /**
+   * Asks the task to run at once (on the loop's next turn): what every change that makes a ref or the exchange due
+   * calls. A change while the task runs wakes nothing, since the run reads it when it computes its next deadline.
+   */
+  wake(): void {
+    if (this.stopped || this.running) {
+      return;
+    }
+    this.woken = true;
+    this.loopStats.wakes += 1;
+    this.peer.loop.wake(this.task);
+  }
+
+  /**
+   * The direct run (Java's `tick()` under `runtime.directRun()`): the tree exchange's and every ref's full tick, now,
+   * due or not. Nothing needs to call it, since the facade schedules itself on the peer's loop; it stays for tests on
+   * virtual time and hand-driven fleets. The loop's deadline is brought forward if the run left earlier work.
+   */
+  tick(): void {
+    if (this.stopped) {
+      return;
+    }
+    this.loopStats.directRuns += 1;
+    this.exchange?.tick();
+    this.refs.tick();
+    if (!this.running) {
+      const loop = this.peer.loop;
+      const at = this.schedule(loop.now());
+      const current = loop.dueOf(this.task);
+      if (at !== null && (current === null || at < current)) {
+        loop.reschedule(this.task, at); // only earlier: a later move would lose a wake already queued
+      }
     }
   }
 
-  tick(): void {
-    this.exchange?.tick();
-    this.refs.tick();
+  /** The earliest wall time the exchange or a ref has work (TreeExchange.nextDue, Refs.nextDue), or null for none. */
+  nextDue(): number | null {
+    const exchange = this.exchange?.nextDue() ?? null;
+    const refs = this.refs.nextDue();
+    return exchange === null ? refs : refs === null ? exchange : Math.min(exchange, refs);
+  }
+
+  /** What the facade's task on the loop did so far. */
+  loopStatsNow(): PdtLoopStats {
+    return { ...this.loopStats };
+  }
+
+  /**
+   * One run of the task on the loop (Java's `Pdt.runDue`): on a run neither a wake nor the held deadline brought, the
+   * look for work no wake announced ({@link Refs.sweep}); then the exchange's tick when it is due and the tick of each
+   * due ref, each reported to the loop as work due at its deadline ({@link DueLoop.foundOverdue}: counted only when the
+   * loop's sweep alone brought the run and held a later deadline); and the next deadline.
+   */
+  private runDue(nowMono: number): number | null {
+    if (this.stopped) {
+      return null;
+    }
+    const woken = this.woken;
+    this.woken = false;
+    this.running = true;
+    try {
+      this.loopStats.runs += 1;
+      const wall = this.peer.now();
+      const mono = (at: number): number => nowMono + (at - wall); // a wall deadline on the loop's monotonic base
+      if (!woken && (this.heldDue === null || this.heldDue > wall)) {
+        // Neither asked nor due: the loop's sweep (or a wall step). The engine looks for changes no wake carried (a
+        // live entry no event announced, a fetch whose end woke nobody) and marks those refs due for the ticks below.
+        this.loopStats.looks += 1;
+        this.refs.sweep();
+      }
+      const exchangeDue = this.exchange?.nextDue() ?? null;
+      if (exchangeDue !== null && exchangeDue <= wall) {
+        DueLoop.foundOverdue(mono(exchangeDue));
+        this.exchange!.tick();
+        this.loopStats.exchangeRuns += 1;
+      }
+      const refsDue = this.refs.nextDue();
+      if (refsDue !== null && refsDue <= wall) {
+        DueLoop.foundOverdue(mono(refsDue)); // as Java's runDue: the loop judges whether a wake was missed
+        if (this.refs.tickDue() > 0) {
+          this.loopStats.dueRuns += 1;
+        }
+      }
+    } finally {
+      this.running = false;
+    }
+    return this.schedule(nowMono);
+  }
+
+  /**
+   * The next deadline on the loop's monotonic clock: the earliest wall deadline of the exchange and the refs, moved to
+   * the monotonic base, no sooner than {@link MIN_RERUN_MILLIS}; null when neither has one (a wake or the loop's sweep
+   * runs the task then). No cap at the backstop: the loop's sweep runs every task each backstop period by itself.
+   */
+  private schedule(nowMono: number): number | null {
+    const next = this.nextDue();
+    this.heldDue = next;
+    return next === null ? null : nowMono + Math.max(MIN_RERUN_MILLIS, next - this.peer.now());
   }
 
   /** Escalated space payloads reassembled here (PD-E-03). */
@@ -260,9 +421,16 @@ export class Pdt {
     return removed;
   }
 
+  /** Leaves the peer's loop for good and flushes the store. */
   stop(): void {
-    this.ticking?.stop();
-    this.ticking = null;
+    if (!this.stopped) {
+      this.stopped = true;
+      this.peer.loop.remove(this.task);
+      this.unlisten();
+      if (this.exchange !== null) {
+        this.exchange.onWork = null;
+      }
+    }
     this.store.flush();
   }
 
@@ -278,6 +446,6 @@ export class Pdt {
       headsLateBy: { ...this.refs.headsLate }, nodesDropped: this.refs.nodesDropped, headsRewritten: this.refs.headsRewritten,
       basesFetched: this.refs.basesFetched, chainFetched: this.refs.chainFetched, nodesHeld: this.store.nodesHeld,
       bytesHeld: this.store.bytesHeld, ...(this.refs.receiver === null ? {} : { push: this.refs.receiver.stats() }),
-      ...(this.exchange === null ? {} : { tree: this.exchange.stats() }) };
+      ...(this.exchange === null ? {} : { tree: this.exchange.stats() }), loop: { ...this.loopStats } };
   }
 }

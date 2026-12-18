@@ -27,11 +27,26 @@
 import { cbor, instantIso } from "@agentspaces/client";
 import type { wire } from "@agentspaces/client";
 import { ASSET_INVOKE_CAPABILITY, DATA_QUERY_CAPABILITY, InvokeError, StringMap, canonicalStrings } from "./entries.js";
+import type { Item, Page, SchemaRef } from "./entries.js";
 
 type Dict = wire.Dict;
 
 /** One query's answer (`AssetProvider.QueryResult`): rows on success or an error message. */
 export type QueryResult = { rows: StringMap[]; error: string | null };
+
+/**
+ * One typed query's answer (`AssetProvider.ItemsResult`, SPEC §6.1a): the schema the items follow, the items, the paging, the source
+ * time, and an error with its code.
+ */
+export type ItemsResult = {
+  schema: SchemaRef; items: Item[]; page?: Page | null; asOf?: Date | string | null;
+  error?: string | null; errorCode?: string;
+};
+
+/** A failed typed answer with its code, such as `unknown-schema` (`AssetProvider.ItemsResult.failed`). */
+export function itemsFailed(schema: SchemaRef, errorCode: string, error: string): ItemsResult {
+  return { schema, items: [], page: null, asOf: null, error, errorCode };
+}
 
 /** A successful query result. */
 export function queryResult(rows: StringMap[]): QueryResult {
@@ -84,6 +99,21 @@ export interface AssetProvider {
   query(asset: string, parameters: StringMap): QueryResult | Promise<QueryResult>;
 
   /**
+   * Answers one query with typed items, for an asker whose `DataQuery` names
+   * `items` in `accepts` (SPEC §6.1a). Optional: without it, or when it returns
+   * null, the runtime answers with text rows from `query`. A provider that
+   * answers typed lists `items` in its cards' `results` access key.
+   *
+   * `schema` is the schema the asker named in `accepts` as `schema:<iri>@<version>`
+   * (srad/a2ui-remix.md §6.3.6 L4), one the card lists in `conformsTo`; absent, the
+   * provider answers in the first of its `conformsTo`. A provider that cannot answer in it
+   * answers `itemsFailed(schema, "unknown-schema", ...)`. One that ignores the argument (a
+   * provider of one schema) is held to it as Java's default method holds it: the runtime
+   * refuses an answer in another schema with `unknown-schema`.
+   */
+  queryItems?(asset: string, parameters: StringMap, schema?: SchemaRef | null): ItemsResult | null | Promise<ItemsResult | null>;
+
+  /**
    * Runs one operation the card's `invoke-ops` allowlists, passing the
    * invocation's id to the target so it can deduplicate (JS-C-04).
    */
@@ -96,7 +126,7 @@ export interface AssetProvider {
  * for), the changed record's key within the asset, and the record normalized
  * to the shape the card declares.
  */
-export type Change = { asset: string; key: string; row: StringMap };
+export type Change = { asset: string; key: string; row: StringMap; schema?: SchemaRef | null; item?: Item | null; op?: string };
 
 /**
  * The materializing provider style (SPEC §6.1a): a connector that pushes

@@ -340,6 +340,36 @@ export class PushReceiver {
     return "late";
   }
 
+  /**
+   * When an announced push of `root` stops being waited for and the follower fetches it (event-driven PDT,
+   * srad/agentspaces-pdt.md §10.3c): the end of its grace, or null when nothing waits for it ({@link check} says
+   * `none` or `late`).
+   */
+  readyAt(name: string, root: string): number | null {
+    const a = this.streams.get(name)?.assemblies.get(root);
+    if (a === undefined || a.anchored < 0 || a.complete || a.late) {
+      return null;
+    }
+    return a.anchored + a.graceMillis;
+  }
+
+  /**
+   * The earliest time {@link expire} drops something (event-driven PDT, srad/agentspaces-pdt.md §10.3c), or null when
+   * no stream holds a root aside.
+   */
+  nextExpiry(): number | null {
+    const floor = this.config.graceMillis * ORPHAN_GRACES;
+    let due: number | null = null;
+    for (const s of this.streams.values()) {
+      for (const a of s.assemblies.values()) {
+        const anchored = a.anchored >= 0;
+        const at = (anchored ? a.anchored + a.graceMillis * ORPHAN_GRACES : a.created + floor) + 1;
+        due = due === null ? at : Math.min(due, at);
+      }
+    }
+    return due;
+  }
+
   /** Drops the bundles of roots held too long: two of its graces after an announcement, two floor graces otherwise. */
   expire(now: number): void {
     const floor = this.config.graceMillis * ORPHAN_GRACES;

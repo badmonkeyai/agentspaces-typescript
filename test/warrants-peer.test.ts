@@ -27,6 +27,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { toHex } from "../src/bytes.js";
+import { dumps, loads } from "../src/cbor.js";
 import { Identity } from "../src/identity.js";
 import { Peer, SpaceAdmissionError } from "../src/peer.js";
 import type { Repeating, TimerPort } from "../src/platform.js";
@@ -128,6 +129,18 @@ class Member extends Peer {
       this.clock.millis + 10 * MINUTE);
     this.rumors.push(wire.rumorBody(`space:${space}`, `c:${entryId}:${this.clock.millis}`, 6,
       wire.claimDelta(entryId, wire.signedClaim(claim, this.identity, null))));
+  }
+
+  /** A claim on `entryId` signed as this peer's agent `worker`, stamped at `stampMillis`; nothing is sent. */
+  signClaim(entryId: string, worker: string, stampMillis: number): Dict {
+    const holder = this.identity.agent(worker);
+    return wire.signedClaim(wire.takeClaim(entryId, this.spaceIdOf(entryId), 1, `${stampMillis}:0:${holder}`, holder,
+      0.0, this.clock.millis + 10 * MINUTE), this.identity, null);
+  }
+
+  /** Holds a signed claim as a snapshot restores it, folded as a delta would fold it. */
+  holdClaim(entryId: string, signed: Dict): void {
+    this.restoreSnapshot({ group: GROUP, states: [], claims: { [entryId]: signed } });
   }
 }
 
@@ -481,4 +494,130 @@ test("D50: an owner's take heard before its entry lands once the entry arrives; 
   assert.equal(r.warrants!.index.refusals.count("jobs", "take", "no-grant"), 1, "the stranger's take is refused, counted");
   assert.equal(r.warrants!.index.refusals.count("jobs", "take", "forged"), 0, "a late take is no forgery");
   assert.equal((r.digestText("jobs").match(/a:c:/g) ?? []).length, 1, "only the stranger's refusal stays acknowledged");
+});
+
+/**
+ * D65 (srad/authorization.md; SPEC §7.5a, draft): an act is judged at its own time. `x` holds `worker` and `clerk`,
+ * writes into the closed ledger and takes a job while it holds them, then the founder ends (or revokes) its roles, and
+ * `x` acts again. A replica that hears it all only after the end judges each write at its record's `issued` stamp and
+ * each claim at its claim's `stamp`.
+ */
+function actsAcrossAnEnd(end: (f: Member, subject: string) => void): { r: Member; before: string[]; after: string[];
+  jobs: string[]; owner: string } {
+  const { clock, f, x } = group();
+  f.warrants!.writeBook({
+    defaultPosture: "guarded",
+    roles: {
+      worker: { say: "Takes jobs", grants: ["take jobs any"] },
+      clerk: { say: "Keeps the ledger", grants: ["write ledger own"] },
+    },
+    spaces: { jobs: { posture: "guarded" }, ledger: { posture: "closed" } },
+  });
+  const subject = w.peerSubject(x.identity.peerId);
+  f.warrants!.grant(subject, ["clerk", "worker"]);
+  const jobs = [f.writeEntry("jobs", JOB, { n: 1 }, "w"), f.writeEntry("jobs", JOB, { n: 2 }, "w")];
+  x.hear(f);
+  const before = x.writeEntry("ledger", JOB, { n: 1 }, "w");
+  x.claim(jobs[0]!, x.spaceIdOf(jobs[0]!), "jobs");
+  clock.millis += MINUTE;
+  end(f, subject);
+  clock.millis += MINUTE;
+  const after = x.writeEntry("ledger", JOB, { n: 2 }, "w");
+  x.claim(jobs[1]!, x.spaceIdOf(jobs[1]!), "jobs");
+  clock.millis += MINUTE;
+  const r = new Member(clock); // the replica that hears it all late
+  r.enableWarrants({ founder: f.identity.peerId });
+  r.hear(f);
+  r.hear(x);
+  return { r, before: [before], after: [after], jobs, owner: x.identity.agent("worker") };
+}
+
+test("D65: an ended grant counts for the acts stamped before its end, at a replica that hears them late, and not after", () => {
+  let ended: w.RoleGrant | null = null;
+  const { r, before, after, jobs, owner } = actsAcrossAnEnd((f, subject) => { ended = f.warrants!.end(subject); });
+  assert.ok(ended !== null, "the founder ended a grant that names roles");
+  const g = ended as w.RoleGrant;
+  assert.deepEqual([...g.roles], ["clerk", "worker"], "the same roles, ended");
+  assert.equal(g.version, 2n);
+  assert.equal(g.notAfterNanos - g.notBeforeNanos, BigInt(w.MAX_GRANT_LIFETIME_MILLIS) * 1_000_000n);
+  assert.equal(r.warrants!.index.grant(g.subject, r.clock.millis)?.key(), g.key(), "the ended grant counts at r");
+  assert.ok(r.holds(before[0]!), "a write stamped while the role was held merges after the end");
+  assert.equal((r.claims.get(jobs[0]!)?.["claim"] as Dict | undefined)?.["holder"], owner,
+    "a take claimed while the role was held merges after the end");
+  assert.equal(r.holds(after[0]!), false, "a write stamped after the end is refused");
+  assert.equal(r.claims.has(jobs[1]!), false, "a take claimed after the end is refused");
+  assert.equal(r.warrants!.index.refusals.count("ledger", "write", "expired"), 1);
+  assert.equal(r.warrants!.index.refusals.count("jobs", "take", "expired"), 1);
+  // the same question at the judge: the act's own time, or none
+  const agent = `${g.subject.substring(w.PEER_PREFIX.length)}/w`;
+  const now = r.clock.millis;
+  const endedAt = Number(g.notAfterNanos / 1_000_000n);
+  assert.equal(r.warrants!.index.judge(agent, w.WRITE, "ledger", JOB, true, {}, now, endedAt - 1).permitted, true);
+  assert.equal(r.warrants!.index.judge(agent, w.WRITE, "ledger", JOB, true, {}, now, endedAt).permitted, false);
+  assert.equal(r.warrants!.index.judge(agent, w.WRITE, "ledger", JOB, true, {}, now).permitted, false,
+    "an act with no stamp of its own is judged as it happens");
+});
+
+test("D65: a revocation counts for no act, whenever the act was stamped", () => {
+  const { r, before, after, jobs } = actsAcrossAnEnd((f, subject) => { f.warrants!.revoke(subject); });
+  assert.equal(r.holds(before[0]!), false, "a write stamped before the revocation is refused too");
+  assert.equal(r.claims.has(jobs[0]!), false, "and a take claimed before it");
+  assert.equal(r.holds(after[0]!), false);
+  assert.equal(r.claims.has(jobs[1]!), false);
+  assert.equal(r.warrants!.index.refusals.count("ledger", "write"), 2);
+  assert.equal(r.warrants!.index.refusals.count("jobs", "take"), 2);
+});
+
+/**
+ * SPEC §7.4 rule two (the store race) under the warrants, as Java's ReplicatedSpace.noteOutbidCompletion: `m` holds
+ * the better claim on its own job; `x`, holding `worker`, claimed it later, never heard of `m`'s claim, and completed
+ * it. `m` hears the displaced claim while `x` holds the role, then (when `revoke`) the founder's revocation of `x`, then
+ * `x`'s completion in a frame of its own. When `completedFirst`, `m` already did the work itself.
+ */
+function storeRace(revoke: boolean, completedFirst: boolean): { m: Member; job: string; refusedTakes: number } {
+  const { clock, f, m, x } = group();
+  writeBook(f);
+  f.warrants!.grant(w.peerSubject(x.identity.peerId), ["worker"]);
+  m.hear(f);
+  const job = m.writeEntry("jobs", JOB, { n: 1 }, "w");
+  x.hear(m);
+  const mClaim = m.signClaim(job, "w", clock.millis);
+  const xClaim = x.signClaim(job, "worker", clock.millis + 10);
+  m.holdClaim(job, mClaim); // the owner's own take of its job (guarded: own)
+  x.holdClaim(job, xClaim);
+  x.completeEntry("jobs", job); // x does not judge, and never heard of m's better claim: it did the work
+  const delta = loads((loads(x.rumors.at(-1)!) as Dict)["payload"] as Uint8Array) as Dict;
+  const stateOnly = wire.rumorBody("space:jobs", `d:${job}`, 6, dumps({ state: delta["state"], claimEntry: null, claim: null }));
+  m.deliver(x, wire.rumorBody("space:jobs", `c:${job}:x`, 6, wire.claimDelta(job, xClaim)));
+  assert.equal((m.claims.get(job)?.["claim"] as Dict)["holder"], m.identity.agent("w"), "m's earlier claim holds");
+  if (completedFirst) {
+    m.completeEntry("jobs", job);
+  }
+  if (revoke) {
+    clock.millis += MINUTE;
+    f.warrants!.revoke(w.peerSubject(x.identity.peerId));
+    m.hear(f);
+  }
+  const before = m.warrants!.index.refusals.count("jobs", "take");
+  m.deliver(x, stateOnly);
+  return { m, job, refusedTakes: m.warrants!.index.refusals.count("jobs", "take") - before };
+}
+
+test("rule two under the warrants: an unadmitted displaced holder's completion is no evidence, noted nowhere", () => {
+  const present = storeRace(true, false);
+  assert.equal(present.m.knowsDisplacedCompletion(present.job), false, "m's take does not acknowledge it");
+  assert.equal(present.refusedTakes, 1, "the holder's take of the entry is refused, at its claim's stamp, and counted");
+  assert.notEqual(present.m.states.get(present.job)!["completed"], true, "the completion itself stays dropped");
+  const done = storeRace(true, true);
+  assert.equal(done.m.duplicateCompletions, 0, "nor is it counted as a duplicate of m's own completion");
+  assert.equal(done.refusedTakes, 1);
+});
+
+test("rule two under the warrants: an admitted displaced holder's completion is noted as before", () => {
+  const present = storeRace(false, false);
+  assert.equal(present.m.knowsDisplacedCompletion(present.job), true, "m's take acknowledges it");
+  assert.equal(present.refusedTakes, 0);
+  const done = storeRace(false, true);
+  assert.equal(done.m.duplicateCompletions, 1, "m did the work too: counted once as a duplicate");
+  assert.equal(done.refusedTakes, 0);
 });

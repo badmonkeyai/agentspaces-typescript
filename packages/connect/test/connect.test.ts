@@ -32,9 +32,10 @@ import test from "node:test";
 
 import { Identity, MemoryNetwork, Peer, Space, Template, capabilities, eq, settle } from "@agentspaces/client";
 import type { wire } from "@agentspaces/client";
-import { AssetChange, AssetInvocation, AssetInvocationResult, ConnectorRuntime, DataQueryClient, TableAssetProvider,
-  assetCards, invoke, scopeAuthorizer } from "../src/index.js";
-import type { AssetProvider, Change, MaterializingAssetProvider, StringMap } from "../src/index.js";
+import { AssetChange, AssetInvocation, AssetInvocationResult, ConnectorRuntime, DataQueryClient, Item, Page, SchemaRef,
+  TableAssetProvider, answersItems, assetCard, assetCards, invoke, itemsOf, queryResult, scopeAuthorizer,
+  valuesOf } from "../src/index.js";
+import type { AssetProvider, Change, ItemsResult, MaterializingAssetProvider, StringMap } from "../src/index.js";
 
 type Dict = wire.Dict;
 const GROUP = "zConnectGroup";
@@ -299,7 +300,10 @@ test("a receiver ignores fields it does not know on the asset-invoke entries (JS
   assert.equal(invocation.v, 2);
   const result = AssetInvocationResult.from({ v: 1, invocationId: "id-1", asset: "orders", operation: "reserve", ok: true,
     result: { reserved: "1" }, error: null, cost: "3" });
-  assert.deepEqual(Object.keys(result), ["v", "invocationId", "asset", "operation", "ok", "result", "error"]);
+  // SPEC §6.1a: the record gains schema and item, null when absent
+  assert.deepEqual(Object.keys(result), ["v", "invocationId", "asset", "operation", "ok", "result", "error", "schema", "item"]);
+  assert.equal(result.schema, null);
+  assert.equal(result.item, null);
   assert.equal(result.ok, true);
 });
 
@@ -333,6 +337,47 @@ test("a result above the inline limit travels as a block or an artifact when the
   } finally {
     hubSwarm.stop();
     agentSwarm.stop();
+    await stop();
+  }
+});
+
+test("a typed provider answers items to an asker that accepts them and text rows to the rest (SPEC §6.1a)", async () => {
+  const ref = new SchemaRef("https://example.com/schemas/Order", "1", "sha256:" + "ab".repeat(32));
+  const rows = [{ id: "1", region: "eu", amount: "120.00", qty: "2" }, { id: "3", region: "eu", amount: "45.50", qty: "5" }];
+  let typedAnswers = 0;
+  let textAnswers = 0;
+  const provider: AssetProvider = {
+    describeAssets: (group, issuer, now) => [assetCard(group, issuer, now, "PT15M", "orders", "postgres://ops/public.orders",
+      "Customer orders", "https://example.com/schemas/Order@1", "PT5M", {},
+      // a typed card declares the schema its answers name, or a reader's default check refuses them as not-declared
+      { mode: "read-only", query: "aspace:cap/data-query", results: "items", conformsTo: `${ref.iri}@${ref.version}#${ref.digest}` })],
+    query: () => { textAnswers += 1; return queryResult(rows); },
+    queryItems: (): ItemsResult => {
+      typedAnswers += 1;
+      return { schema: ref, items: rows.map((r) => new Item(r.id, "r1", "2026-12-14T00:00:00Z", false,
+        { id: r.id, region: r.region, amount: r.amount, qty: Number(r.qty) })), page: new Page("3", false, 2) };
+    },
+  };
+  const { members: [agent], connector, stop } = await fleet(provider, 1);
+  try {
+    await until(() => assetCards(agent, "orders").length === 1);
+    const card = assetCards(agent, "orders")[0]!;
+    assert.ok(answersItems(card));
+    const client = new DataQueryClient(agent, { requester: "analyst" });
+    const typed = await client.items(card, { "where.region": "eu" }, "15s");
+    assert.ok(typed !== null && typed.result.typed());
+    assert.deepEqual(typed.result.rows, [], "rows only for an asker that accepts nothing else");
+    assert.deepEqual(itemsOf(typed.result).map((i) => i.key), ["1", "3"]);
+    assert.equal(valuesOf(typed.result)[1]!["qty"], 5);
+    assert.equal(typed.result.page!.total, 2);
+    const text = await client.fetch("orders", { "where.region": "eu" }, "15s");
+    assert.ok(text !== null && !text.fromCache && !text.result.typed());
+    assert.deepEqual(valuesOf(text.result).map((v) => v["qty"]), ["2", "5"]);
+    assert.equal(typedAnswers, 1);
+    assert.equal(textAnswers, 1);
+    assert.equal(connector.typedAnswers, 1);
+    assert.equal(connector.executed, 2);
+  } finally {
     await stop();
   }
 });

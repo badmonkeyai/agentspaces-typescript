@@ -371,3 +371,70 @@ test("a linear swap whose function throws releases the taken head and rethrows t
     closeAll(nodes);
   }
 });
+
+test("PDT refs: a successor cancelled before its superseded parent leaves no parent as a head (PD-R-03, PD-R-06)", async () => {
+  // The order of cancels across owners (Java's CancelOrderTest): a writes P, b writes C over P and D over C, and a
+  // sees P superseded a second after b sees C superseded, so b's grace on C ends first. C waits while P, a version it
+  // supersedes, is live; cancelled first, it left P superseded through no live entry, a head again on every member,
+  // which a then never cancelled.
+  const nodes = fleet(2);
+  const [a, b] = nodes as [Node, Node];
+  const clock = { millis: Date.now() };
+  for (const n of nodes) {
+    (n.peer as unknown as { now: () => number }).now = () => clock.millis;
+  }
+  try {
+    const ra = a.pdt.ref<pdt.PMap<string, V>>("refs", "facts", "map");
+    const rb = b.pdt.ref<pdt.PMap<string, V>>("refs", "facts", "map");
+    const p = (await ra.swap((m) => m.assoc("base", "p"))).root();
+    await run(nodes, 2);
+    assert.deepEqual(rb.heads().map((h) => h.root), [p]);
+    await rb.swap((m) => m.assoc("kc", "c"));
+    const d = (await rb.swap((m) => m.assoc("kd", "d"))).root();
+    await run([b], 1); // b: C superseded at its swap
+    clock.millis += 1000;
+    await run([a], 1); // a: P superseded a second later
+    for (let i = 0; i < 6; i++) { // past both graces
+      clock.millis += 1000;
+      await run([b], 1);
+      await run([a], 1);
+    }
+    for (const r of [ra, rb]) {
+      assert.deepEqual(r.heads().map((h) => h.root), [d], "D alone, no superseded version a head again");
+      const m = await r.deref();
+      assert.deepEqual([m.get("base"), m.get("kc"), m.get("kd")], ["p", "c", "d"]);
+    }
+  } finally {
+    closeAll(nodes);
+  }
+});
+
+// Guard (2026-12-14, PDT SRAD §10.3b): a reader records every head as its event arrives, as Java's toHead does, so
+// a version written and cancelled between two of its reads is still known for the next merge's base walk.
+test("a version written and cancelled between two reads is known at the reader from its event", async () => {
+  const nodes = fleet(2);
+  const [a, r] = nodes as [Node, Node];
+  const clock = { millis: Date.now() };
+  for (const n of nodes) {
+    (n.peer as unknown as { now: () => number }).now = () => clock.millis;
+  }
+  try {
+    const ra = a.pdt.ref<pdt.PMap<string, V>>("refs", "facts", "map");
+    const rr = r.pdt.ref<pdt.PMap<string, V>>("refs", "facts", "map");
+    await ra.swap((m) => m.assoc("k0", 0));
+    await run(nodes, 2);
+    assert.equal((await rr.deref()).get("k0"), 0); // the reader's last read before the writes below
+    const v1 = (await ra.swap((m) => m.assoc("k1", 1))).root();
+    const v2 = (await ra.swap((m) => m.assoc("k2", 2))).root();
+    for (let i = 0; i < 4; i++) { clock.millis += 1000; await run([a], 1); }   // past the grace: a cancels v1
+    type ReaderState = { known: Map<string, unknown> };
+    type WriterState = { own: Map<string, { root: string }> };
+    const reader = [...(r.pdt.refs as unknown as { states: Map<string, ReaderState> }).states.values()][0]!;
+    const writer = [...(a.pdt.refs as unknown as { states: Map<string, WriterState> }).states.values()][0]!;
+    assert.ok(![...writer.own.values()].some((o) => o.root === v1), "the writer cancelled v1");
+    assert.ok(reader.known.has(v1), "the reader recorded v1 from its event, with no read in between");
+    assert.ok(reader.known.has(v2), "and v2");
+  } finally {
+    closeAll(nodes);
+  }
+});

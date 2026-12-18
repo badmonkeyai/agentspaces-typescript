@@ -86,6 +86,18 @@ export const MAX_DRIFT_MILLIS = 10 * 60 * 1000;
 export const DEFAULT_GRANT_LIFETIME_MILLIS = 7 * 24 * 3600 * 1000;
 /** The longest lifetime a grant may have. */
 export const MAX_GRANT_LIFETIME_MILLIS = 30 * 24 * 3600 * 1000;
+/**
+ * WarrantRules.countsFor (srad/authorization.md D65; SPEC §7.5a, draft): whether a grant counts for an act. It does
+ * when it is live on the judge's clock, or when it names at least one role and was live at the act's own time, an
+ * instant strictly before `nowMillis`. A grant that names no role, a revocation, counts for no act whenever stamped;
+ * an act with no stamp of its own (`actMillis` null or 0) is judged as it happens.
+ */
+export function countsFor(grant: RoleGrant, nowMillis: number, actMillis: number | null = null): boolean {
+  if (grant.liveAt(nowMillis)) {
+    return true;
+  }
+  return actMillis !== null && actMillis > 0 && actMillis < nowMillis && !grant.revokes && grant.liveAt(actMillis);
+}
 /** The write lease of a role book entry; renewed at two thirds. */
 export const BOOK_LEASE_MILLIS = 365 * 24 * 3600 * 1000;
 /** How often a signer renews each live grant it signed (D8). */
@@ -1851,11 +1863,16 @@ export class WarrantsIndex {
     return [...out].sort();
   }
 
-  private granted(agent: string, v: View, nowMillis: number): Set<string> {
+  /**
+   * The roles an agent holds for an act (D65): of each of its subjects' counted grants, one live on the judge's clock,
+   * or one that names roles and was live at the act's own time (`actMillis`, before the judge's clock; 0 for an act
+   * judged as it happens). A grant that names no role, a revocation, counts for no act.
+   */
+  private granted(agent: string, v: View, nowMillis: number, actMillis = 0): Set<string> {
     const roles = new Set<string>();
     for (const subject of this.subjectsIn(agent, nowMillis, v)) {
       const g = v.newest.get(subject);
-      if (g !== undefined && g.liveAt(nowMillis)) {
+      if (g !== undefined && countsFor(g, nowMillis, actMillis > 0 ? actMillis : null)) {
         g.roles.forEach((r) => roles.add(r));
       }
     }
@@ -1868,15 +1885,20 @@ export class WarrantsIndex {
    * WarrantsIndex.judge: one act of one agent on one entry. An officer may do anything; a reserved kind needs a
    * permission naming it; an attested tag needs `stamp` for it; otherwise the space's posture gives a member what
    * SPEC §7.5a says and the agent's roles add their permissions. Before any book counts every space is closed (D27).
+   *
+   * `actMillis` (D65) is the act's own time, for a merged entry's write, renewal or completion, or a merged take
+   * claim: a grant that names roles and was live then counts for the act even after it ended, so what a party did
+   * while it held the role still merges here after the party retired; a revocation counts for no act. 0 judges the
+   * act as it happens.
    */
   judge(agent: string, verb: string, space: string, kind: string | null, own: boolean,
-        tags: { readonly [key: string]: unknown }, nowMillis: number): Decision {
+        tags: { readonly [key: string]: unknown }, nowMillis: number, actMillis = 0): Decision {
     const v = this.view(nowMillis);
     const whose = own ? OWN : ANY;
     if (this.officerIn(agent, v)) {
       return allow("officer: every right", true);
     }
-    const granted = [...this.granted(agent, v, nowMillis)].sort();
+    const granted = [...this.granted(agent, v, nowMillis, actMillis)].sort();
     const member = !observerOnly(new Set(granted));
     const book = v.book;
     const posture = postureOf(book, space);
@@ -2285,6 +2307,11 @@ export type EntryFacts = {
   tags: { readonly [key: string]: unknown };
   /** The decoded value: for the warrants kinds, the record, or null when it does not decode. */
   value: () => RoleBook | RoleGrant | null;
+  /**
+   * The act's own time, the physical part of its stamp (a merged record's `issued`, a renewal's lease stamp, a merged
+   * claim's `stamp`), or absent or 0 for an act this replica judges as it happens (D65).
+   */
+  actMillis?: number;
 };
 
 /** The value of a `warrants` entry's payload, read strictly as its reserved kind, or null when it does not decode. */
@@ -2658,7 +2685,7 @@ export class Warrants {
       return this.admitsWarrants(agent, scope, verb, facts, nowMillis);
     }
     const own = scope === "WRITE" || (facts.owner !== null && facts.owner === agent);
-    const decision = this.index.judge(agent, verb, space, facts.kind, own, facts.tags, nowMillis);
+    const decision = this.index.judge(agent, verb, space, facts.kind, own, facts.tags, nowMillis, facts.actMillis ?? 0);
     if (!decision.permitted) {
       this.index.refusals.refused(space, verb, decision.reason!, decision.explain);
       return false;
@@ -2723,7 +2750,7 @@ export class Warrants {
       return (own.permitted ? any : own).explain;
     }
     const own = scope === "WRITE" || (facts.owner !== null && facts.owner === agent);
-    return this.index.judge(agent, verb, space, facts.kind, own, facts.tags, nowMillis).explain;
+    return this.index.judge(agent, verb, space, facts.kind, own, facts.tags, nowMillis, facts.actMillis ?? 0).explain;
   }
 
   private officerSubject(agent: string, nowMillis: number): string {
@@ -2768,6 +2795,26 @@ export class Warrants {
   /** A newer, empty grant: revokes every role the subject held. */
   revoke(subject: string): RoleGrant {
     return this.grant(subject, []);
+  }
+
+  /**
+   * GroupWarrants.end (srad/authorization.md D65): ends a subject's roles without disowning its past acts, with a
+   * newer grant naming the same roles from MAX_GRANT_LIFETIME ago until now. It counts for no act from now on, and for
+   * every act stamped in its span, so what the party did while it held the roles still merges at a replica that hears
+   * it late. It is written under a lease of the grant's longest span, so it outlives the grant it ends while such acts
+   * can arrive. Null when the subject has no counted grant naming roles. Revoke ({@link revoke}) for cause.
+   */
+  end(subject: string): RoleGrant | null {
+    const now = Math.trunc(this.host.now());
+    const current = this.index.grant(subject, now);
+    if (current === null || current.revokes) {
+      return null;
+    }
+    const ended = signGrant({ group: this.host.group, subject, roles: current.roles, book: this.index.bookVersion(now),
+      version: current.version + 1n, issuedAt: this.stamp(now), notBefore: instantIso(now - MAX_GRANT_LIFETIME_MILLIS),
+      notAfter: instantIso(now) }, this.host.identity);
+    this.host.writeWarrantsEntry(GRANT_TYPE, ended.dict, MAX_GRANT_LIFETIME_MILLIS);
+    return ended;
   }
 
   /**

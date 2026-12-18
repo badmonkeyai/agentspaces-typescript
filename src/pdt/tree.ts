@@ -106,6 +106,10 @@ export function featureLevel(ad: Dict | null): number {
 export const SEALING_AAD_PREFIX = "aspace:pdt|";
 export const CAPABILITY_AD_TYPE = "CapabilityAdvertisement";
 export const ADVERTISEMENT_TTL_MILLIS = 15 * 60 * 1000;
+/** A complete holding is renewed this long after it was written (its lease is 2 minutes). */
+const HOLDING_RENEW_MILLIS = 50_000;
+/** A partial holding is counted again, once the store moved, this long after it was written. */
+const HOLDING_RECOUNT_MILLIS = 10_000;
 const LEVELS_WITHOUT_HAVES = 2;
 const NODE_FRAMING_BYTES = 5;
 const MESSAGE_FRAMING_BYTES = 5 + 12 + 16;
@@ -827,6 +831,8 @@ export class TreeFetch {
   static readonly TIMEOUTS_BEFORE_DROP = 3;
   static readonly DROP_MILLIS = 60_000;
   static readonly STALL_MILLIS = 10_000;
+  /** How often a running fetch reads the holders again. */
+  static readonly SOURCES_REFRESH_MILLIS = 5_000;
 
   readonly sources = new Map<string, Source>();
   private readonly requests = new Map<number, Request>();
@@ -865,6 +871,49 @@ export class TreeFetch {
 
   get complete(): boolean {
     return this.done && this.failure === null;
+  }
+
+  /**
+   * Runs `listener` once when the fetch finishes, complete or failed (at once when it has): how a facade that started
+   * the fetch hears it end without looking on a timer (event-driven PDT, srad/agentspaces-pdt.md §10.3c).
+   */
+  onDone(listener: () => void): void {
+    if (this.done) {
+      listener();
+    } else {
+      this.waiters.push(listener);
+    }
+  }
+
+  /**
+   * The earliest wall time {@link tick} has work (event-driven PDT, srad/agentspaces-pdt.md §10.3c), or null once the
+   * fetch is done: a request's timeout, the late mark after which the endgame asks another source, the stall's end, the
+   * start of a stall the last tick did not mark yet, and the re-read of the holders every
+   * {@link TreeFetch.SOURCES_REFRESH_MILLIS} while the fetch runs (a source that was dropped or lacked a node is
+   * judged again then). Frames that arrive move the fetch on by themselves, so they need no deadline here.
+   */
+  nextDue(): number | null {
+    if (this.done) {
+      return null;
+    }
+    const now = this.host.nowMillis();
+    let due = this.sourcesReadAt + TreeFetch.SOURCES_REFRESH_MILLIS;
+    for (const request of this.requests.values()) {
+      const s = request.source;
+      due = Math.min(due, request.sent + Math.max(TreeFetch.MIN_TIMEOUT_MILLIS, s.srttMillis > 0 ? 8 * s.srttMillis : 0) + 1);
+      if (request.kind === NODE_WANT && !request.duplicated) {
+        const late = request.sent + Math.max(1000, 2 * Math.max(0, s.srttMillis)) + 1;
+        if (late > now) {
+          due = Math.min(due, late); // only ahead: a late request the endgame passed by waits for the next change
+        }
+      }
+    }
+    if (this.stalledSince !== 0) {
+      due = Math.min(due, this.stalledSince + TreeFetch.STALL_MILLIS);
+    } else if (this.stalled(now)) {
+      due = now; // the tick marks the stall's start
+    }
+    return due;
   }
 
   await(timeoutMillis: number): Promise<boolean> {
@@ -951,7 +1000,7 @@ export class TreeFetch {
     }
     const now = this.host.nowMillis();
     this.timeOut(now);
-    if (now - this.sourcesReadAt >= 5000) {
+    if (now - this.sourcesReadAt >= TreeFetch.SOURCES_REFRESH_MILLIS) {
       this.refreshSources();
     }
     this.schedule();
@@ -1431,12 +1480,18 @@ export class TreeFetch {
     }
   }
 
-  private checkStalled(now: number): void {
-    const usable = this.ordered(now);
+  /** Whether nothing is in flight, something is still wanted, and no usable source may have it. */
+  private stalled(now: number): boolean {
     const anything = this.frontier.size > 0 || this.subtreesPending.length > 0 || (this.root !== null && !this.host.store.has(this.root));
-    const stalled = this.requests.size === 0 && anything && (usable.length === 0
-      || [...this.frontier].every((cid) => usable.every((s) => s.lacks(cid, now))));
-    if (!stalled) {
+    if (this.requests.size !== 0 || !anything) {
+      return false;
+    }
+    const usable = this.ordered(now);
+    return usable.length === 0 || [...this.frontier].every((cid) => usable.every((s) => s.lacks(cid, now)));
+  }
+
+  private checkStalled(now: number): void {
+    if (!this.stalled(now)) {
       this.stalledSince = 0;
       return;
     }
@@ -1476,7 +1531,9 @@ export interface TreeExchangeOptions {
   level?: number;
 }
 
-interface HolderState { entryId: string | null; writtenAt: number; count: number; complete: boolean }
+interface HolderState { entryId: string | null; writtenAt: number; count: number; complete: boolean;
+  /** The store's node count when the holding was last counted: a partial holding is counted again only after it moved. */
+  countedAt: number }
 
 /** The outcome of a possession challenge (P2-S-07): whether every pick verified within the deadline, and why not. */
 export interface ChallengeResult { passed: boolean; proven: number; picks: number; failure: string | null; millis: number }
@@ -1604,6 +1661,7 @@ export class TreeExchange {
   advertise(): void {
     this.advertisedAt = this.peer.now();
     this.peer.publishAd(CAPABILITY_AD_TYPE, this.advertisement());
+    this.worked();
   }
 
   /** The newest unexpired content-swarm advertisement of a member, or null. */
@@ -1730,6 +1788,8 @@ export class TreeExchange {
     f.start();
     if (f.done) {
       this.fetches.delete(root);
+    } else {
+      this.worked();
     }
     return f;
   }
@@ -1746,8 +1806,55 @@ export class TreeExchange {
     f.start();
     if (f.done) {
       this.fetches.delete(key);
+    } else {
+      this.worked();
     }
     return f;
+  }
+
+  /**
+   * Told when this exchange takes on work with a deadline of its own (a fetch, a reconciliation, a challenge, a holding
+   * or the advertisement written), so the facade that schedules it reads {@link nextDue} again (event-driven PDT,
+   * srad/agentspaces-pdt.md §10.3c). The Pdt facade sets it; it only wakes, it never runs the work itself.
+   */
+  onWork: (() => void) | null = null;
+
+  private worked(): void {
+    this.onWork?.();
+  }
+
+  /**
+   * The earliest wall time {@link tick} has work, or null for none (event-driven PDT, srad/agentspaces-pdt.md §10.3c):
+   * each running fetch's {@link TreeFetch.nextDue}, a finished fetch to drop, each reconciliation's round timer or
+   * resume, each possession challenge's deadline, the renewal of each complete holding (50 s after it was written) and
+   * the recount of a partial one whose store moved (10 s after it was written), and the advertisement's renewal at half
+   * its lease. Running {@link tick} before it is safe: nothing there is due, so nothing happens.
+   */
+  nextDue(): number | null {
+    const now = this.peer.now();
+    let due = this.advertisedAt + ADVERTISEMENT_TTL_MILLIS / 2;
+    for (const f of this.fetches.values()) {
+      due = Math.min(due, f.done ? now : f.nextDue() ?? Number.POSITIVE_INFINITY);
+    }
+    for (const session of this.sessions) {
+      due = Math.min(due, session.finished ? now : session.nextDue() ?? Number.POSITIVE_INFINITY);
+    }
+    for (const challenge of this.challenges.values()) {
+      due = Math.min(due, challenge.deadline);
+    }
+    for (const [root, state] of this.holderState) {
+      if (!this.store.has(root)) {
+        continue; // refreshHolding has nothing to say of a root not here
+      }
+      if (state.entryId === null) {
+        due = now;
+      } else if (state.complete) {
+        due = Math.min(due, state.writtenAt + HOLDING_RENEW_MILLIS);
+      } else if (state.countedAt !== this.store.nodesHeld) {
+        due = Math.min(due, state.writtenAt + HOLDING_RECOUNT_MILLIS);
+      }
+    }
+    return Number.isFinite(due) ? due : null;
   }
 
   tick(): void {
@@ -1804,11 +1911,11 @@ export class TreeExchange {
     }
     let state = this.holderState.get(root);
     if (state === undefined) {
-      state = { entryId: null, writtenAt: 0, count: -1, complete: false };
+      state = { entryId: null, writtenAt: 0, count: -1, complete: false, countedAt: -1 };
       this.holderState.set(root, state);
     }
     const now = this.peer.now();
-    const due = force || state.entryId === null || (now - state.writtenAt >= 10_000 && !state.complete);
+    const due = force || state.entryId === null || (now - state.writtenAt >= HOLDING_RECOUNT_MILLIS && !state.complete);
     if (due) {
       const reachable = this.store.reachable(root);
       let count = 0;
@@ -1818,6 +1925,7 @@ export class TreeExchange {
         }
       }
       const complete = this.store.complete(root);
+      state.countedAt = this.store.nodesHeld;
       if (!force && state.count === count && state.complete === complete && state.entryId !== null) {
         return;
       }
@@ -1830,7 +1938,8 @@ export class TreeExchange {
       state.complete = complete;
       state.writtenAt = now;
       this.holdingsChanged();
-    } else if (now - state.writtenAt >= 50_000 && state.entryId !== null) {
+      this.worked();
+    } else if (now - state.writtenAt >= HOLDING_RENEW_MILLIS && state.entryId !== null) {
       try {
         this.peer.renewEntry(this.content.space.name, state.entryId, 120_000, null);
         state.writtenAt = now;
@@ -1884,6 +1993,7 @@ export class TreeExchange {
     });
     this.sessions.add(session);
     session.start();
+    this.worked();
     const counted = (o: Outcome): Outcome => {
       this.sketchRetries += o.retries;
       return o;
@@ -1944,6 +2054,7 @@ export class TreeExchange {
         deadline: sent + CHALLENGE_DEADLINE_MILLIS + 8 * roundTrip, resolve };
       this.challenges.set(`${store}|${req}`, challenge);
       this.send(store, challengeMessage(req, root, picks.map((cid) => ({ cid }))));
+      this.worked();
     });
   }
 

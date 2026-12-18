@@ -192,6 +192,27 @@ test("a dead leader is replaced and the new leader commits (JS-Q-REL-04 in minia
   assert.ok(second.currentTerm() > first.currentTerm());
 });
 
+test("a one-member log elects itself and applies in order (Java's aOneMemberLogElectsItselfAndAppliesInOrder)", async () => {
+  // No vote reply ever arrives in a one-member log, so the candidate's own vote must win at once.
+  const bus = new Bus();
+  const ids = ["zSolo"];
+  const stores = new Map(ids.map((id) => [id, new MemoryLogStore()]));
+  const { logs, applied } = await cluster(bus, ids, stores);
+  const leader = await awaitLeader(logs);
+  assert.equal(leader.self, "zSolo");
+  assert.equal(leader.parameters()["role"], "leader");
+  assert.ok(await leader.submit(new TextEncoder().encode("one")));
+  assert.ok(await leader.submit(new TextEncoder().encode("two")));
+  await ticks(logs, 2);
+  assert.deepEqual(applied.get("zSolo"), ["1:one", "2:two"]);
+  assert.equal(bus.sent.length, 0, "a sole member sends no frames");
+  // It stays the leader across many heartbeats: it never stands for election again.
+  const term = leader.currentTerm();
+  await ticks(logs, 40);
+  assert.ok(leader.isLeader());
+  assert.equal(leader.currentTerm(), term);
+});
+
 test("the Raft frames encode as the Java records do (golden raft_*)", () => {
   if (GOLDEN["raft_request_vote_cbor"] === undefined) {
     return; // the generator has not run with the Raft vectors yet

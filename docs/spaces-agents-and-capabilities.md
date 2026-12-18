@@ -254,8 +254,7 @@ import { FileNodeBackend } from "@agentspaces/client/node";
 
 const content = new Content(new Pipes(peer), new Space(peer, "content"));
 const values = new Pdt(peer, { content, store: new pdt.NodeStore(new FileNodeBackend("/var/lib/aspace/pdt")) });
-content.run();
-values.run();                                          // ticks the exchange and the refs
+content.run();                                         // the facade below needs no run(): it schedules itself
 const facts = values.ref<pdt.PMap<string, pdt.CborValue>>("research", "facts", "map");
 await facts.swap((m) => m.assoc("sky", "blue"));       // a new head; the delta rides inline up to 32 KiB
 const value = await facts.deref();                     // the single head, or the merge of several
@@ -263,6 +262,17 @@ value.get("sky");
 facts.watch((v) => console.log(v.count()));            // each new head once its nodes are here
 facts.history(5);                                      // earlier versions by base links
 ```
+
+The facade runs itself. It joins its peer's loop (`peer.loop`) as one task
+when it is built, and that task does only the work that is due, then sleeps
+until its next deadline: a head's renewal at half its lease, a superseded
+head's cancel after its grace, a failed fetch's backoff, a fetch's timeout.
+Any change to the ref space, a fetch that ends, or a swap wakes it at once.
+There is no `run()` and nothing to tick; `values.tick()` is only a direct run
+for tests that drive time by hand. `values.stats().loop` counts the task's
+runs. Once a minute the loop's backstop sweep runs every task, this one too;
+`peer.loop.health().backstopFound` counts, per task, work a sweep found that
+no wake announced, which should stay empty.
 
 A ref is the set of live `PRef` entries with one name in a space; `swap`
 reads the heads, applies the function, writes the new nodes and a head whose

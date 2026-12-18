@@ -1115,6 +1115,20 @@ export class SketchSession {
     return true;
   }
 
+  /**
+   * The earliest wall time {@link tick} has work, or null once done (event-driven PDT, srad/agentspaces-pdt.md
+   * §10.3c): the resume after a backoff, else the moment the round's answer is late past its timer.
+   */
+  nextDue(): number | null {
+    if (this.done) {
+      return null;
+    }
+    if (this.resumeAt !== null) {
+      return this.resumeAt;
+    }
+    return this.sentAt + Math.max(ROUND_TIMEOUT_MILLIS, this.srtt > 0 ? 8 * this.srtt : 0) + 1;
+  }
+
   /** Starts again when a round's answer is late past its timer, after a backoff; fails after the last retry. */
   tick(now: number): void {
     if (this.done) {

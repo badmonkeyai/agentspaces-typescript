@@ -28,9 +28,11 @@
  */
 
 import { createInterface } from "node:readline";
-import { Identity, Peer, groupIdFromFounding } from "@agentspaces/client";
+import { Identity, Peer, cbor, groupIdFromFounding } from "@agentspaces/client";
+import type { wire } from "@agentspaces/client";
 import "@agentspaces/client/node";
-import { ConnectorRuntime, TableAssetProvider } from "../../src/index.js";
+import { ConnectorRuntime, Item, Page, SchemaRef, TableAssetProvider } from "../../src/index.js";
+import type { AssetProvider, ItemsResult, StringMap } from "../../src/index.js";
 
 const sleep = (millis: number) => new Promise((resolve) => setTimeout(resolve, millis));
 
@@ -49,7 +51,25 @@ async function main(): Promise<number> {
       console.log(JSON.stringify({ event: "reserve", invocationId, qty: params["qty"] ?? "0", runs: reserved.length }));
       return { reserved: params["qty"] ?? "0", invocationId };
     } });
-  const connector = new ConnectorRuntime(peer, provider, { connectorName: "ts-connector", pollTimeout: 500,
+  // SPEC §6.1a: the table answers typed items to an asker that accepts them,
+  // values keeping their types (a decimal as text, an integer, a date as text), and says so on its card
+  const ref = new SchemaRef("https://example.com/schemas/Order", "1", process.env["ORDER_SCHEMA_DIGEST"] ?? "");
+  const qty: { [id: string]: number } = { "1": 2, "2": 1, "3": 5 };
+  const typed: AssetProvider = {
+    describeAssets: (group, issuer, now) => provider.describeAssets(group, issuer, now).map((card) => ({
+      // the data card (D23): typed items conforming to the order schema, which the Java reader's default check holds it to
+      ...card, access: cbor.canonicalMap({ ...(card["access"] as wire.Dict), results: "items",
+        conformsTo: "https://example.com/schemas/Order@1" }) })),
+    query: (asset, parameters) => provider.query(asset, parameters),
+    invoke: (asset, operation, params, invocationId) => provider.invoke(asset, operation, params, invocationId),
+    queryItems: async (asset, parameters): Promise<ItemsResult> => {
+      const rows = (await provider.query(asset, parameters)).rows as StringMap[];
+      return { schema: ref, items: rows.map((r) => new Item(r["id"]!, "r1", "2026-12-14T00:00:00Z", false,
+        { id: r["id"], region: r["region"], amount: r["amount"], qty: qty[r["id"]!], placed: `2026-12-0${r["id"]}` })),
+        page: new Page(rows.length > 0 ? rows[rows.length - 1]!["id"]! : "", false, rows.length), asOf: "2026-12-14T00:00:00Z" };
+    },
+  };
+  const connector = new ConnectorRuntime(peer, typed, { connectorName: "ts-connector", pollTimeout: 500,
     log: (line) => console.log(JSON.stringify({ event: "log", line })) });
   connector.start();
   console.log(JSON.stringify({ event: "up", peerId: peer.identity.peerId, assets: connector.assets() }));
