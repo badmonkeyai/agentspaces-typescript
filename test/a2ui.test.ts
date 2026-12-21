@@ -225,6 +225,14 @@ test("client functions are functionCalls the renderer runs, and a sequence's ste
   assert.throws(() => a2ui.clientCall("setValue", { path: "/rows/0", value: 1 }), /setValue writes under \/_page\/ or \/form\/ only/);
   assert.throws(() => a2ui.clientCall("openOverlay", { surface: "s", as: "popup" }), /a drawer or a modal/);
   assert.throws(() => a2ui.clientCall("export", { binding: "/rows", format: "xlsx" }), /export saves csv or png/);
+  // export takes the catalog's chart and filterBy too (completeness 0.8.0 S2)
+  assert.deepEqual(a2ui.clientCall("export", { binding: "/rows", format: "png", chart: "byPeril" }),
+    { functionCall: { "@call": "export", args: { binding: "/rows", format: "png", chart: "byPeril" } } });
+  assert.deepEqual(a2ui.clientCall("export", { binding: "/rows", format: "csv", filterBy: ["severity", "region"] }),
+    { functionCall: { "@call": "export", args: { binding: "/rows", format: "csv", filterBy: ["severity", "region"] } } });
+  assert.throws(() => a2ui.clientCall("export", { binding: "/rows", format: "png", chart: "by peril" }), /export's chart is a component id/);
+  assert.throws(() => a2ui.clientCall("export", { binding: "/rows", format: "csv", filterBy: Array.from({ length: 17 }, (_, i) => `f${i}`) }),
+    /export's filterBy names at most 16 page filters/);
   assert.throws(() => a2ui.clientCall("toggleFilter", { field: "x" }), /needs the argument value/);
   assert.throws(() => a2ui.clientCall("copy", { value: "x", extra: 1 }), /copy has no argument extra/);
   assert.throws(() => a2ui.sequence(), /a sequence runs 1 to 16 steps/);

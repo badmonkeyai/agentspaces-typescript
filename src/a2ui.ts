@@ -647,6 +647,7 @@ const FUNCTION_NAME = /^[\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]{0,63}$/u;
 export const WRITABLE = /^\/(_page|form)(\/[^/]+)+$/;
 const FILTER_FIELD = /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/;
 const WIDTH = /^\d{1,4}(px|rem|%)$/;
+const CHART = /^[A-Za-z0-9_.:-]{1,128}$/;
 /** Each client function's arguments: the names it takes, and the ones it needs. */
 const CLIENT_ARGS: Record<ClientFunction, { known: readonly string[]; required: readonly string[]; needsArgs: boolean }> = {
   setValue: { known: ["path", "value"], required: ["path"], needsArgs: true },
@@ -656,7 +657,7 @@ const CLIENT_ARGS: Record<ClientFunction, { known: readonly string[]; required: 
   openOverlay: { known: ["surface", "as", "title", "width"], required: ["surface", "as"], needsArgs: true },
   closeOverlay: { known: [], required: [], needsArgs: false },
   copy: { known: ["value"], required: ["value"], needsArgs: true },
-  export: { known: ["binding", "format", "name"], required: ["binding", "format"], needsArgs: true },
+  export: { known: ["binding", "format", "name", "chart", "filterBy"], required: ["binding", "format"], needsArgs: true },
   sequence: { known: ["calls"], required: ["calls"], needsArgs: true },
 };
 
@@ -684,6 +685,12 @@ function clientArgs(fn: ClientFunction, args: Record<string, unknown>, where: st
     if (args.width !== undefined && (typeof args.width !== "string" || !WIDTH.test(args.width))) throw new RangeError(`${where}: an overlay's width is a size such as 480px, 30rem or 40%: ${String(args.width)}`);
   }
   if (fn === "export" && args.format !== "csv" && args.format !== "png") throw new RangeError(`${where}: export saves csv or png: ${String(args.format)}`);
+  if (fn === "export" && args.chart !== undefined && (typeof args.chart !== "string" || !CHART.test(args.chart))) {
+    throw new RangeError(`${where}: export's chart is a component id: ${String(args.chart)}`);
+  }
+  if (fn === "export" && args.filterBy !== undefined && (!Array.isArray(args.filterBy) || args.filterBy.length > 16 || args.filterBy.some(f => typeof f !== "string"))) {
+    throw new RangeError(`${where}: export's filterBy names at most 16 page filters`);
+  }
   // the arguments' keys are names; each value is a literal or a 1.0 binding, never v0.9.1's
   for (const [k, v] of Object.entries(args)) if (fn !== "sequence") binding(`${where}.args.${k}`, v, k === "params");
   return args;

@@ -182,7 +182,8 @@ export class OrderedFleet {
         send: (to, payload) => voter.sendPipe(to, ORDERED_LOG_TYPE, payload),
         onFrame: (handler) => { voter.pipeHandlers.set(ORDERED_LOG_TYPE, handler); },
       };
-      this.logs.set(voter.identity.peerId, new RaftLog(pipes, ids, this.applier(voter), { random }));
+      // driven by hand every 15 ms (drive): the counted form of SPEC §8
+      this.logs.set(voter.identity.peerId, new RaftLog(pipes, ids, this.applier(voter), { random, handPeriodMillis: 15 }));
     }
   }
 

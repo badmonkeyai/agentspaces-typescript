@@ -37,6 +37,14 @@ const { dumps, loads } = cbor;
 export const TYPE = "aspace:cap/ordered-log";
 /** The authorizer's operations the log asks about. */
 export type Operation = "RAFT_VOTER" | "RAFT_CLIENT";
+/**
+ * The heartbeat period of a log on time, and the base of its election timeout (SPEC v0.1.37 §8 and §9.5): on a started
+ * peer the leader heartbeats every 250 ms on a deadline of its own and a follower's election timeout is five to nine of
+ * these, 1.25 to 2.25 s, whatever the driver's tick. A log driven by hand with an explicit period
+ * ({@link RaftOptions.handPeriodMillis}) counts that period instead.
+ */
+export const HEARTBEAT_MILLIS = 250;
+
 /** Client submits one non-member may make per second (RaftLog.CLIENT_SUBMITS_PER_SECOND). */
 export const CLIENT_SUBMITS_PER_SECOND = 32;
 
@@ -53,9 +61,14 @@ export type RaftOptions = {
   store?: LogStore;
   /** Epoch milliseconds, for the client budget and the advertised lease. */
   clock?: () => number;
-  /** The tick period the driver runs at, in milliseconds (RaftLog.DEFAULT_TICK_PERIOD = 1 s). */
-  tickMillis?: number;
-  /** The election timeout in ticks is 5 + random(5): a seedable source for tests. */
+  /**
+   * Drives the log by hand at this explicit period (SPEC §8, the one place the specification keeps counted periods: "for a
+   * host that drives the log itself"): the election timeout is five to nine of the caller's `tick()` calls, the leader
+   * heartbeats on every tick, and the lease is the timeout times this period. Unset (the default), the log runs on time,
+   * as on a started peer: see {@link HEARTBEAT_MILLIS}.
+   */
+  handPeriodMillis?: number;
+  /** The election timeout is 5 + random(5) base periods: a seedable source for tests. */
   random?: () => number;
   /** Who may drive or submit (the profile's authorizer); the default admits the member set and any client. */
   authorizer?: (peer: string, operation: Operation) => boolean;
@@ -80,7 +93,8 @@ export class RaftLog {
   readonly members: string[];
   private readonly store: LogStore;
   private readonly clock: () => number;
-  private tickMillis: number;
+  /** The explicit period of a log driven by hand, or null for a log on time (the started peer's rule). */
+  private readonly handPeriod: number | null;
   private readonly random: () => number;
   private readonly authorizer: (peer: string, operation: Operation) => boolean;
   private readonly applied: (command: Uint8Array, index: number) => void;
@@ -92,7 +106,11 @@ export class RaftLog {
   private commitIndex = 0;
   private lastApplied = 0;
   private leaderHint: string | null = null;
+  /** Ticks since the election timer was reset: a log driven by hand counts them. */
   private electionElapsed = 0;
+  /** When the election timer was last reset, on the monotonic clock: a log on time judges by it. */
+  private electionResetAt = 0;
+  /** The election timeout in base periods, 5 to 9, drawn per term. */
   private electionTimeout: number;
   private readonly votesGranted = new Set<string>();
   private readonly nextIndex = new Map<string, number>();
@@ -123,12 +141,16 @@ export class RaftLog {
     this.applied = applied;
     this.store = options.store ?? new MemoryLogStore();
     this.clock = options.clock ?? Date.now;
-    this.tickMillis = options.tickMillis ?? 1000;
+    if (options.handPeriodMillis !== undefined && !(options.handPeriodMillis > 0)) {
+      throw new Error(`a hand-driven period must be positive: ${options.handPeriodMillis}`);
+    }
+    this.handPeriod = options.handPeriodMillis ?? null;
     this.random = options.random ?? Math.random;
     this.authorizer = options.authorizer ?? ((peer, operation) => operation === "RAFT_CLIENT"
       || this.members.includes(peer));
     this.monotonic = options.monotonic ?? monotonicMillis;
     this.electionTimeout = this.newElectionTimeout();
+    this.electionResetAt = this.monotonic();
     this.loaded = this.store.load().then((state) => {
       this.term = state.term;
       this.votedFor = state.votedFor;
@@ -154,11 +176,13 @@ export class RaftLog {
     this.role = "FOLLOWER";
     this.lastHeartbeatAt = null;
     this.leaderHint = null;
+    this.scheduled();
   }
 
   resume(): void {
     this.suspended = false;
-    this.electionElapsed = 0;
+    this.resetElectionTimer();
+    this.scheduled();
   }
 
   isSuspended(): boolean {
@@ -193,14 +217,6 @@ export class RaftLog {
     return this.log.length;
   }
 
-  /** The cadence the driver really runs at (RaftLog.driverCadence), for the advertised lease. */
-  driverCadence(tickMillis: number): void {
-    if (!(tickMillis > 0)) {
-      throw new Error(`cadence must be positive: ${tickMillis}`);
-    }
-    this.tickMillis = tickMillis;
-  }
-
   /**
    * RaftLog.describe: the capability advertisement's parameters (the host adds the envelope fields). A leader's
    * `leaseUntil` is renewed only at a role or term change and once half of it has passed (SPEC v0.1.36 §8; Java's
@@ -218,7 +234,7 @@ export class RaftLog {
       // once: its leaseUntil was written on the old wall, so a reader would judge it lapsed or far too long.
       if (lease === null || lease.term !== this.term || mono >= lease.issuedMono + lease.span / 2
           || Math.abs((now - lease.issuedAt) - (mono - lease.issuedMono)) > WALL_STEP_MILLIS) {
-        const span = this.tickMillis * this.electionTimeout;
+        const span = this.electionTimeoutMillis();
         this.advertised = { until: now + span, issuedAt: now, issuedMono: mono, span, term: this.term };
       }
       parameters["leaseUntil"] = new Date(this.advertised!.until).toISOString().replace(/\.000Z$/, "Z");
@@ -228,9 +244,69 @@ export class RaftLog {
     return parameters;
   }
 
+  /**
+   * The base period: the 250 ms heartbeat of a log on time, or the explicit period of a log driven by hand. The election
+   * timeout and the lease are five to nine of these.
+   *
+   * SPEC v0.1.37 §8 and §9.5, owner decision of 2026-12-18: on a started peer, a log driven by a service host included,
+   * the timing is in time, 1.25 to 2.25 s, whatever the driver's tick. Before, the timeout was five to nine of the
+   * driver's ticks, 250 to 450 ms at a 50 ms tick. Since JS-R-06 took its one-second floor (2026-12-16), a host keeps
+   * its voter role through sub-second stalls, so a tick-counted timeout would have the others elect around a leader
+   * that is merely slow, and the lease would run out before a stall that is no drift had ended.
+   */
+  private basePeriodMillis(): number {
+    return this.handPeriod ?? HEARTBEAT_MILLIS;
+  }
+
+  /** This term's election timeout in milliseconds: its five to nine base periods. */
+  private electionTimeoutMillis(): number {
+    return this.basePeriodMillis() * this.electionTimeout;
+  }
+
   /** The shortest election timeout a follower draws: five base periods. */
   private minElectionMillis(): number {
-    return 5 * this.tickMillis;
+    return 5 * this.basePeriodMillis();
+  }
+
+  /** Restarts the election timer: no tick counted and the timer's start now. */
+  private resetElectionTimer(): void {
+    this.electionElapsed = 0;
+    this.electionResetAt = this.monotonic();
+  }
+
+  /** Whether the election timer ran out: counted ticks by hand, elapsed time on time. */
+  private electionDue(): boolean {
+    return this.handPeriod !== null ? this.electionElapsed >= this.electionTimeout
+      : this.monotonic() - this.electionResetAt >= this.electionTimeoutMillis();
+  }
+
+  /**
+   * Told whenever this log's next deadline may have moved (a timer reset, a role change, a heartbeat, a suspension), so a
+   * driver that runs it on deadlines ({@link nextDue}) arms again. `OrderedLogHost` sets it for a log on time.
+   */
+  onSchedule: (() => void) | null = null;
+
+  private scheduled(): void {
+    this.onSchedule?.();
+  }
+
+  /**
+   * The next instant {@link tick} has work, on the monotonic clock, for a log on time (SPEC §8: the heartbeat "on a
+   * deadline of its own"): a leader's next heartbeat, or the end of the lease its card advertised; anyone else's election
+   * deadline. Null for a log driven by hand (its caller drives it) and for a suspended one (its resume says).
+   */
+  nextDue(): number | null {
+    if (this.handPeriod !== null || this.suspended) {
+      return null;
+    }
+    if (this.role === "LEADER") {
+      let due = (this.lastHeartbeatAt ?? this.monotonic()) + HEARTBEAT_MILLIS;
+      if (this.advertised !== null && this.advertised.term === this.term) {
+        due = Math.min(due, this.advertised.issuedMono + this.advertised.span);
+      }
+      return due;
+    }
+    return this.electionResetAt + this.electionTimeoutMillis();
   }
 
   /**
@@ -254,8 +330,9 @@ export class RaftLog {
     this.leaderHint = null;
     this.lastHeartbeatAt = null;
     this.advertised = null;
-    this.electionElapsed = 0;
+    this.resetElectionTimer();
     this.leaseStepDowns++;
+    this.scheduled();
     return true;
   }
 
@@ -267,6 +344,7 @@ export class RaftLog {
       }
     }
     this.lastHeartbeatAt = this.monotonic();
+    this.scheduled();
   }
 
   /** RaftLog.submit: appends when leading, forwards under the leader hint, or returns false. */
@@ -295,10 +373,14 @@ export class RaftLog {
       return;
     }
     if (this.role === "LEADER" && !this.guardLease()) {
-      this.heartbeat();
+      // by hand, a heartbeat every tick; on time, one every HEARTBEAT_MILLIS whatever the driver's rate
+      if (this.handPeriod !== null || this.lastHeartbeatAt === null
+          || this.monotonic() - this.lastHeartbeatAt >= HEARTBEAT_MILLIS) {
+        this.heartbeat();
+      }
     } else if (this.role !== "LEADER") {
       this.electionElapsed++;
-      if (this.electionElapsed >= this.electionTimeout) {
+      if (this.electionDue()) {
         await this.startElection();
       }
     }
@@ -378,7 +460,8 @@ export class RaftLog {
     const grant = requestTerm === this.term && upToDate && (this.votedFor === null || this.votedFor === candidate);
     if (grant) {
       this.votedFor = candidate;
-      this.electionElapsed = 0;
+      this.resetElectionTimer();
+      this.scheduled();
       await this.saveTermVoteDurably(); // the vote is durable before the reply leaves
     }
     this.send(from, frame("voteReply", { term: this.term, granted: grant }));
@@ -425,7 +508,8 @@ export class RaftLog {
       return;
     }
     this.leaderHint = String(append["leader"]);
-    this.electionElapsed = 0;
+    this.resetElectionTimer();
+    this.scheduled();
     const prevLogIndex = num(append["prevLogIndex"]);
     const prevMatches = prevLogIndex === 0
       || (prevLogIndex <= this.log.length && this.log[prevLogIndex - 1].term === num(append["prevLogTerm"]));
@@ -489,8 +573,9 @@ export class RaftLog {
     this.votedFor = this.self;
     this.votesGranted.clear();
     this.votesGranted.add(this.self);
-    this.electionElapsed = 0;
     this.electionTimeout = this.newElectionTimeout();
+    this.resetElectionTimer();
+    this.scheduled();
     await this.saveTermVoteDurably(); // the candidacy is durable before any request leaves
     // A candidate whose own vote is already a majority (a one-member log) wins at once: no reply will ever arrive
     // to count, and without this it would stand for election every timeout and never lead.
@@ -517,8 +602,9 @@ export class RaftLog {
     this.role = "FOLLOWER";
     this.lastHeartbeatAt = null;
     this.votesGranted.clear();
-    this.electionElapsed = 0;
     this.electionTimeout = this.newElectionTimeout();
+    this.resetElectionTimer();
+    this.scheduled();
     if (changed) {
       await this.saveTermVoteDurably();
     }

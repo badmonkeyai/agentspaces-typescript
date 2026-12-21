@@ -69,7 +69,7 @@ async function cluster(bus: Bus, ids: string[], stores: Map<string, MemoryLogSto
     const list: string[] = [];
     applied.set(id, list);
     const log = new RaftLog(bus.pipes(id), ids, (command, index) => list.push(`${index}:${new TextDecoder().decode(command)}`),
-      { store: stores.get(id), random, clock: () => 1_800_000_000_000 });
+      { store: stores.get(id), random, clock: () => 1_800_000_000_000, handPeriodMillis: 1000 }); // driven by hand
     await log.ready();
     logs.set(id, log);
   }

@@ -72,13 +72,49 @@ export class OrderedLogHost {
         + "a peer hosts at most one ordered log per group");
     }
     const pipes = new Pipes(peer);
+    // On the peer's clocks unless the caller names others: the wall for the advertised lease, the monotonic clock (the
+    // peer's timers, virtual time in a test) for the election timer, the heartbeat, and the lease guard.
     this.raft = new RaftLog({
       peerId: peer.identity.peerId,
       send: (to, payload) => pipes.send(to, TYPE, payload),
       onFrame: (handler) => pipes.onCapability(TYPE, handler),
-    }, members, (command) => this.apply(command), options);
+    }, members, (command) => this.apply(command),
+    { clock: () => peer.now(), monotonic: () => peer.monotonic(), ...options });
     this.advertiseEvery = options.advertiseEveryMillis ?? 60_000;
     hosted.set(key, this);
+    if (options.handPeriodMillis === undefined) {
+      this.runOnTime();
+    }
+  }
+
+  /** The task name of this log on its peer's loop. */
+  get task(): string {
+    return `ordered-log:${this.space}`;
+  }
+
+  /**
+   * A log on time runs itself (SPEC v0.1.37 §8: the leader heartbeats every 250 ms "on a deadline of its own", and a
+   * follower's election timer is 1.25 to 2.25 s whatever any driver's tick): one task on the peer's loop, armed at
+   * {@link RaftLog.nextDue} and moved whenever the log says its deadline did. A host that also ticks it as a duty
+   * (the service host) changes nothing: a tick before a deadline does nothing.
+   */
+  private runOnTime(): void {
+    const loop = this.peer.loop;
+    const task = this.task;
+    const arm = (): void => {
+      if (loop.has(task)) {
+        loop.reschedule(task, this.raft.nextDue());
+      }
+    };
+    let inFlight = false;
+    loop.add(task, () => {
+      if (!inFlight) { // one tick at a time: it awaits durable writes, and the next deadline is read once it is done
+        inFlight = true;
+        void this.tick().finally(() => { inFlight = false; }).then(arm, arm);
+      }
+      return this.raft.nextDue();
+    }, this.raft.nextDue());
+    this.raft.onSchedule = arm;
   }
 
   /** Resolves once the voter's store has been read. */
@@ -90,11 +126,6 @@ export class OrderedLogHost {
   async tick(): Promise<void> {
     await this.raft.tick();
     this.advertise();
-  }
-
-  /** The cadence the host really ticks at, for the advertised lease (RaftLog.driverCadence). */
-  driverCadence(tickMillis: number): void {
-    this.raft.driverCadence(tickMillis);
   }
 
   /** Publishes the `aspace:cap/ordered-log` advertisement (RaftLog.describe) when its parameters changed or it aged. */
@@ -215,6 +246,10 @@ export class OrderedLogHost {
   /** Forgets this host so the peer may host another log of the group; the voter stops ticking. */
   close(): void {
     this.raft.suspend();
+    this.raft.onSchedule = null;
+    if (this.peer.loop.has(this.task)) {
+      this.peer.loop.remove(this.task);
+    }
     const key = `${this.peer.identity.peerId}@${this.peer.group}`;
     if (hosted.get(key) === this) {
       hosted.delete(key);

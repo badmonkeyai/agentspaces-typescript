@@ -19,8 +19,8 @@
  * golden.json reads here as Java's WarrantsVectorsTest reads it. Each permission text parses to its canonical text and
  * CBOR; each malformed text is refused at its position with Java's expected token; each book and grant decodes to
  * exactly its bytes and verifies, or is undecodable, refused by its signer's standing, or expired at the judging
- * instant, as `warrants_cases` says; and the roles hint carries `warrants_role_grant_cbor`. The file must hold all 19
- * entries: a missing one fails.
+ * instant, as `warrants_cases` says; and the roles hint carries `warrants_role_grant_cbor`. The file must hold all 20
+ * entries (the 19 of annex I.10 and `warrants_role_grant_person_cbor`, srad/person-subject.md): a missing one fails.
  */
 
 import assert from "node:assert/strict";
@@ -28,8 +28,9 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { createHash } from "node:crypto";
 
-import { fromHex, toHex } from "../src/bytes.js";
+import { fromHex, toBase64Url, toHex } from "../src/bytes.js";
 import { dumps } from "../src/cbor.js";
 import { Identity } from "../src/identity.js";
 import * as records from "../src/records.js";
@@ -82,9 +83,10 @@ test("every replace case replaces or is outranked as it says (D46, outrank to re
   assert.deepEqual([...new Set(cases.map((c) => c.verdict))].sort(), ["outranked", "replaces"]);
 });
 
-test("golden.json holds the 19 warrants entries of annex I.10", () => {
+test("golden.json holds the 20 warrants entries of annex I.10 (19, and the person grant of 2026-12-20)", () => {
   const keys = Object.keys(GOLDEN).filter((k) => k.startsWith("warrants_"));
-  assert.equal(keys.length, 19, keys.join(", "));
+  assert.equal(keys.length, 20, keys.join(", "));
+  assert.ok(keys.includes("warrants_role_grant_person_cbor"));
   for (const c of recordCases()) {
     assert.ok(keys.includes(c.vector), `${c.vector} is a vector of the file`);
   }
@@ -283,4 +285,51 @@ test("a book and a grant signed here are byte for byte the founder's vectors (Ed
     assert.equal(toHex(signed.bytes), toHex(bytes(key)), key);
   }
   assert.equal(w.readBook(bytes("warrants_role_book_cbor")).group, GOLDEN["founding_group_id"]);
+});
+
+test("the person grant vector decodes, verifies, re-encodes and re-signs byte for byte (warrants_role_grant_person_cbor)", () => {
+  const wire = bytes("warrants_role_grant_person_cbor");
+  const grant = w.readGrant(wire);
+  assert.equal(toHex(dumps(grant.dict)), toHex(wire), "re-encodes to its bytes");
+  assert.ok(grant.verifies());
+  assert.equal(grant.subject, w.personSubject("https://idp.example.org", "ana"), "person:<sha-256 of issuer|sub>");
+  assert.ok(w.isPersonSubject(grant.subject));
+  assert.deepEqual([...grant.roles], ["analyst"]);
+  const row = (GOLDEN["warrants_cases"] as Case[]).find((c) => c.vector === "warrants_role_grant_person_cbor");
+  assert.ok(row !== undefined, "warrants_cases has the person grant's row");
+  assert.equal(row.verdict, "valid");
+  assert.equal(w.grantRefusal(grant, row.signer as w.Standing), null);
+  assert.ok(grant.liveAt(Date.parse(row.now!)));
+  const golden = Identity.fromPkcs8(fromHex(GOLDEN["private_key_pkcs8"] as string));
+  const signed = w.signGrant({ group: grant.group, subject: grant.subject, roles: grant.roles, book: grant.book,
+    version: grant.version, issuedAt: grant.issuedAt, notBefore: grant.notBefore, notAfter: grant.notAfter }, golden);
+  assert.equal(toHex(signed.bytes), toHex(wire));
+});
+
+test("a person subject is the SHA-256 hex of issuer|sub, names custom roles only, and never rides the roles hint", () => {
+  const ana = w.personSubject("https://idp.example.org", "ana");
+  assert.equal(ana, `person:${createHash("sha256").update("https://idp.example.org|ana", "utf8").digest("hex")}`);
+  assert.ok(ana.startsWith(w.PERSON_PREFIX));
+  assert.ok(w.isSubject(ana));
+  for (const bad of [ana.toUpperCase().replace("PERSON:", "person:"), ana.slice(0, -1), "person:", `${ana}0`, `Person:${ana.slice(7)}`]) {
+    assert.equal(w.isPersonSubject(bad), false, bad);
+    assert.equal(w.isSubject(bad), false, bad);
+  }
+  assert.throws(() => w.personSubject("", "ana"));
+  assert.throws(() => w.personSubject("https://idp.example.org", ""));
+  const golden = Identity.fromPkcs8(fromHex(GOLDEN["private_key_pkcs8"] as string));
+  const person = w.readGrant(bytes("warrants_role_grant_person_cbor"));
+  const fields = { group: person.group, subject: person.subject, book: person.book, version: person.version,
+    issuedAt: person.issuedAt, notBefore: person.notBefore, notAfter: person.notAfter };
+  for (const builtIn of w.BUILT_IN_ROLES) {
+    assert.throws(() => w.signGrant({ ...fields, roles: [builtIn] }, golden), `a person grant naming ${builtIn} is undecodable`);
+    assert.throws(() => w.signGrant({ ...fields, roles: ["analyst", builtIn] }, golden), `analyst and ${builtIn}`);
+  }
+  const worker = w.readGrant(bytes("warrants_role_grant_cbor"));
+  assert.throws(() => w.hint([person]), /person/, "a hint written never carries a person grant");
+  assert.throws(() => w.hint([worker, person]), /person/);
+  const smuggled = toBase64Url(dumps([worker.dict, person.dict]));
+  assert.throws(() => w.readHint(smuggled), /person/, "a reader refuses a hint that carries a person grant");
+  assert.throws(() => w.parseGrants(smuggled));
+  assert.equal(w.readHint(w.hint([worker])).length, 1);
 });

@@ -242,7 +242,7 @@ test("README 3: two clerks confirm every order exactly once through an ordered l
       // a voter ticks at 250 ms, the Raft heartbeat
       const host = new ServiceHost(identity, GROUP, { tickMillis: 250, spaces: ["orders", "receipts"], log: null,
         listeners: [{ scheme: "tcp", bind: "127.0.0.1:0" }], seeds: i === 0 ? [] : [seedOf(voters[0])] });
-      const log = new OrderedLogHost(host.peer, "orders", members, { residency: "service", tickMillis: 250 });
+      const log = new OrderedLogHost(host.peer, "orders", members, { residency: "service" });
       await log.ready();
       host.addDuty(log);                                               // the voter ticks with its host
       await host.start();
@@ -296,7 +296,7 @@ test("README 3's voters keep their duty through the scheduling stalls of a loade
   const source = readFileSync(new URL("../../test/readme.test.ts", import.meta.url), "utf8");
   const doc = readFileSync(new URL("../../../../docs/how-to-use-ai.md", import.meta.url), "utf8");
   const ticks = snippetTicks(source, "ordered");
-  assert.equal(ticks.length, 2, "the host's and the log's cadence");
+  assert.equal(ticks.length, 1, "the host's cadence (the log runs on time: SPEC §8, 2026-12-18)");
   const docOrdered = doc.slice(doc.indexOf("// two Node voters: a log needs a majority"));
   assert.deepEqual(snippetTicks(docOrdered.slice(0, docOrdered.indexOf("const clerks")), "ordered"), ticks,
     "the document shows the cadence the test runs");

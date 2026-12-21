@@ -54,6 +54,7 @@
 
 import { compare, toBase64Url, toHex, utf8 } from "./bytes.js";
 import { CborValue, canonicalMap, dumps } from "./cbor.js";
+import { cryptoPort } from "./crypto.js";
 import { Identity, deriveId, instantIso } from "./identity.js";
 import * as records from "./records.js";
 import type { Kind, Schema } from "./records.js";
@@ -112,6 +113,12 @@ export const MAX_HINT_BYTES = 2048;
 export const PEER_PREFIX = "peer:";
 export const AGENT_PREFIX = "agent:";
 export const DELEGATION_PREFIX = "delegation:";
+/**
+ * The prefix of a person subject (srad/person-subject.md; SPEC §7.5a "Person subjects", draft 2026-12-20): `person:`
+ * and the SHA-256, in lower-case hex, of the UTF-8 text `issuer|sub`. Looked up only: a person never acts on the
+ * fabric, so no agent is judged under it.
+ */
+export const PERSON_PREFIX = "person:";
 
 /** The local name a peer-wide question is judged under: the peer's and its delegations' subjects, never an agent's. */
 export const PEER_ASKS = "*";
@@ -537,8 +544,45 @@ export function isDelegationSubject(subject: unknown): subject is string {
     && SHA256_HEX.test(subject.substring(DELEGATION_PREFIX.length));
 }
 
+/**
+ * WarrantRules.personSubject: the subject that names a person by the pair a trusted door proved, `person:` and the
+ * SHA-256 hex of the UTF-8 text `issuer|sub`, so no name or email reaches the replicated `warrants` space.
+ */
+export function personSubject(issuer: string, sub: string): string {
+  if (typeof issuer !== "string" || issuer.length === 0) {
+    throw new RangeError("a person subject needs an issuer");
+  }
+  if (typeof sub !== "string" || sub.length === 0) {
+    throw new RangeError("a person subject needs a sub");
+  }
+  return PERSON_PREFIX + toHex(cryptoPort().sha256(utf8(`${issuer}|${sub}`)));
+}
+
+/**
+ * WarrantRules.isPersonSubject: `person:<64 lower-case hex>`, a subject that is looked up only, names custom roles only,
+ * and never acts, signs or rides the `aspace:roles` hint.
+ */
+export function isPersonSubject(subject: unknown): subject is string {
+  return typeof subject === "string" && subject.startsWith(PERSON_PREFIX)
+    && SHA256_HEX.test(subject.substring(PERSON_PREFIX.length));
+}
+
+/** Whether the text is a subject of one of the four forms. */
 export function isSubject(subject: unknown): subject is string {
-  return isPeerSubject(subject) || isAgentSubject(subject) || isDelegationSubject(subject);
+  return isPeerSubject(subject) || isAgentSubject(subject) || isDelegationSubject(subject) || isPersonSubject(subject);
+}
+
+/**
+ * WarrantRules.personRole: whether a person grant's role counts under a book. The book defines it as a custom role that
+ * carries no permission; a built-in role never does, and a role that carries a permission never counts for a person,
+ * whatever book named it when the grant was signed.
+ */
+export function personRole(role: string, book: RoleBook | null): boolean {
+  if (book === null || isBuiltInRole(role)) {
+    return false;
+  }
+  const custom = book.roles.get(role);
+  return custom !== undefined && custom.grants.length === 0;
 }
 
 /** Whether a subject names the peer or one of its agents. */
@@ -693,6 +737,9 @@ function checkGrant(value: Dict): boolean {
   }
   if (roles.includes(OFFICER) && isDelegationSubject(value["subject"])) {
     return false; // an officer is a peer: or agent: subject, never a delegation
+  }
+  if (isPersonSubject(value["subject"]) && roles.some(isBuiltInRole)) {
+    return false; // a person: subject names custom roles only
   }
   if (bigOf(value["book"]) < 0n || bigOf(value["version"]) < 1n) {
     return false;
@@ -1072,6 +1119,9 @@ export function hint(grants: readonly RoleGrant[]): string {
   if (grants.some((g) => g.sig === null)) {
     throw new RangeError("the roles hint carries signed grants only");
   }
+  if (grants.some((g) => isPersonSubject(g.subject))) {
+    throw new RangeError("the roles hint never carries a person: grant");
+  }
   const bytes = dumps(grants.map((g) => g.dict));
   if (bytes.length > MAX_HINT_BYTES) {
     throw new RangeError(`the roles hint holds at most ${MAX_HINT_BYTES} bytes: ${bytes.length}`);
@@ -1119,6 +1169,9 @@ export function readHint(value: string): RoleGrant[] {
   const grants = items.map((item) => new RoleGrant(item, dumps(item)));
   if (grants.some((g) => g.sig === null)) {
     throw new RangeError("the roles hint carries signed grants only");
+  }
+  if (grants.some((g) => isPersonSubject(g.subject))) {
+    throw new RangeError("the roles hint never carries a person: grant");
   }
   return grants;
 }
@@ -1722,6 +1775,47 @@ export class WarrantsIndex {
   /** The newest counted grant for a subject, live or not. */
   grant(subject: string, nowMillis: number): RoleGrant | null {
     return this.view(nowMillis).newest.get(subject) ?? null;
+  }
+
+  /**
+   * WarrantsIndex.personRoles (srad/person-subject.md; SPEC §7.5a "Person subjects", draft): of the counted grant of a
+   * `person:` subject, when it is live, each role the counted book defines as a custom role carrying no permission
+   * ({@link personRole}). A lookup only: no agent, peer or delegation is judged under a person subject
+   * ({@link subjectsOf}), so a person grant admits no write, take or read, gives no standing and never rides the hint.
+   * An app asks it at each act, so a revocation counts from the next act. Sorted; empty with no live grant or no book.
+   * Throws when the subject is not a `person:` subject.
+   */
+  personRoles(subject: string, nowMillis: number): string[] {
+    if (!isPersonSubject(subject)) {
+      throw new RangeError(`not a person: subject: ${subject}`);
+    }
+    const v = this.view(nowMillis);
+    const g = v.newest.get(subject);
+    if (g === undefined || g.revokes || v.book === null || !g.liveAt(nowMillis)) {
+      return [];
+    }
+    return g.roles.filter((role) => personRole(role, v.book)).sort();
+  }
+
+  /**
+   * WarrantsIndex.heldUntil (task 3fd3cc49): the latest `notAfter`, in milliseconds, of every grant this index holds for
+   * a subject, from any signer, counted or not: how long a revocation of the subject must be kept. Null when it holds
+   * none.
+   */
+  heldUntil(subject: string): number | null {
+    const bySigner = this.grants.get(subject);
+    if (bySigner === undefined) {
+      return null;
+    }
+    let latest: bigint | null = null;
+    for (const list of bySigner.values()) {
+      for (const g of list) {
+        if (latest === null || g.notAfterNanos > latest) {
+          latest = g.notAfterNanos;
+        }
+      }
+    }
+    return latest === null ? null : Number(latest / NANOS_PER_MILLI);
   }
 
   /** Every subject's newest counted grant. */
@@ -2369,7 +2463,9 @@ export class Warrants {
     const grants: RoleGrant[] = [];
     for (const g of options.grants ?? []) {
       for (const grant of typeof g === "string" ? parseGrants(g, "the configured grant") : [g]) {
-        if (grant.group === host.group && grant.verifies() && !grants.some((h) => h.key() === grant.key())) {
+        // a person: grant never rides the roles hint (srad/person-subject.md decision 3)
+        if (grant.group === host.group && grant.verifies() && !grants.some((h) => h.key() === grant.key())
+            && !isPersonSubject(grant.subject)) {
           grants.push(grant);
         }
       }
@@ -2784,17 +2880,64 @@ export class Warrants {
       issuedAt: this.stamp(now), notBefore: instantIso(at), notAfter: instantIso(at + lifetimeMillis) }, this.host.identity);
   }
 
-  /** GroupWarrants.grant: signs and writes a grant, under a lease that ends at its `notAfter`. */
+  /**
+   * GroupWarrants.grant: signs and writes a grant, under a lease that ends at its `notAfter`. A `person:` grant names
+   * custom roles without permissions only (srad/person-subject.md decision 3); an empty `roles` revokes ({@link revoke}).
+   */
   grant(subject: string, roles: readonly string[], lifetimeMillis = DEFAULT_GRANT_LIFETIME_MILLIS): RoleGrant {
     const now = this.host.now();
+    if (isPersonSubject(subject)) {
+      this.refusePermissionBearing(subject, roles, now);
+    }
+    if (roles.length === 0) {
+      return this.revokeFor(subject, lifetimeMillis, now);
+    }
     const grant = this.signGrant(subject, roles, lifetimeMillis, now);
     this.host.writeWarrantsEntry(GRANT_TYPE, grant.dict, Math.max(1, Math.trunc(lifetimeMillis)));
     return grant;
   }
 
-  /** A newer, empty grant: revokes every role the subject held. */
+  /**
+   * A newer, empty grant: revokes every role the subject held, for DEFAULT_GRANT_LIFETIME or until the latest grant held
+   * for the subject would have expired, whichever is later (task 3fd3cc49).
+   */
   revoke(subject: string): RoleGrant {
     return this.grant(subject, []);
+  }
+
+  /**
+   * GroupWarrants.revoke (task 3fd3cc49; SPEC §7.5a "Revocations", draft): a revocation is kept until every grant it
+   * revokes would have expired. Its `notAfter` reaches the latest `notAfter` this replica holds for the subject (at most
+   * MAX_GRANT_LIFETIME from now, the record's own bound), and its entry's lease reaches that instant even past the bound,
+   * so a replica that joins later never finds the revoked grant alone.
+   */
+  private revokeFor(subject: string, lifetimeMillis: number, now: number): RoleGrant {
+    const at = Math.trunc(now);
+    const revoked = this.index.heldUntil(subject) ?? at;
+    let life = lifetimeMillis;
+    const covering = revoked - at;
+    if (covering > life) {
+      life = Math.min(covering, MAX_GRANT_LIFETIME_MILLIS);
+    }
+    const revocation = this.signGrant(subject, [], life, now);
+    const kept = Math.max(Number(revocation.notAfterNanos / NANOS_PER_MILLI), revoked) - at;
+    this.host.writeWarrantsEntry(GRANT_TYPE, revocation.dict, Math.max(1, kept));
+    return revocation;
+  }
+
+  /**
+   * A `person:` grant names custom roles only (srad/person-subject.md decision 3): the signer refuses a role the counted
+   * book gives permissions, since a person never acts on the fabric. A built-in role is refused by the record itself.
+   */
+  private refusePermissionBearing(subject: string, roles: readonly string[], now: number): void {
+    const book = this.index.book(now);
+    for (const role of roles) {
+      const custom = book?.roles.get(role);
+      if (book !== null && custom !== undefined && custom.grants.length > 0) {
+        throw new RangeError(`a person: grant names custom roles without permissions only; ${role} carries `
+          + `${custom.grants.length} permission(s) in book v${book.version} (${subject})`);
+      }
+    }
   }
 
   /**

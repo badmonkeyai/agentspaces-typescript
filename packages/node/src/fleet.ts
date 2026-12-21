@@ -196,7 +196,7 @@ export async function startFleet(config: FleetConfig, baseDir: string,
       const members = log.members.includes(identity.peerId) ? log.members : [...log.members, identity.peerId];
       const store = new FileLogStore(under(log.logDir ?? `${config.keystore}/ordered-log-${log.space}`));
       const ordered = new OrderedLogHost(host.peer, log.space, members,
-        { store, residency: config.residency, tickMillis: config.tickMillis });
+        { store, residency: config.residency }); // on time (SPEC §8): the host tick does not set the Raft timing
       await ordered.ready();
       host.addDuty(ordered);
     }

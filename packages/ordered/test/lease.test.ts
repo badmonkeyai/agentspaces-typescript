@@ -54,7 +54,7 @@ async function cluster(clock: { wall: number; mono: number }) {
   const logs = new Map<string, RaftLog>();
   for (const id of ids) {
     const log = new RaftLog(bus.pipes(id), ids, () => undefined, { store: new MemoryLogStore(), random,
-      clock: () => clock.wall, monotonic: () => clock.mono, tickMillis: 1000 });
+      clock: () => clock.wall, monotonic: () => clock.mono, handPeriodMillis: 1000 }); // driven by hand at 1 s (SPEC §8)
     await log.ready();
     logs.set(id, log);
   }

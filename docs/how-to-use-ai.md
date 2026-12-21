@@ -138,7 +138,7 @@ for (const [i, identity] of identities.entries()) {
   // a voter ticks at 250 ms, the Raft heartbeat
   const host = new ServiceHost(identity, GROUP, { tickMillis: 250, spaces: ["orders", "receipts"], log: null,
     listeners: [{ scheme: "tcp", bind: "127.0.0.1:0" }], seeds: i === 0 ? [] : [seedOf(voters[0])] });
-  const log = new OrderedLogHost(host.peer, "orders", members, { residency: "service", tickMillis: 250 });
+  const log = new OrderedLogHost(host.peer, "orders", members, { residency: "service" });
   await log.ready();
   host.addDuty(log);                                               // the voter ticks with its host
   await host.start();

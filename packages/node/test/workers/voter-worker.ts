@@ -45,7 +45,7 @@ async function main(): Promise<number> {
   });
   const members = [...memberIds.split(",").filter((m) => m.length > 0), identity.peerId];
   const ordered = new OrderedLogHost(host.peer, "jobs", members, {
-    residency: "service", tickMillis: 250,
+    residency: "service",
     store: logDir !== undefined ? new FileLogStore(logDir) : undefined,
   });
   await ordered.ready();

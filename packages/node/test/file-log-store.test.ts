@@ -98,7 +98,7 @@ test("a voter restarted from its file store keeps its vote and does not vote twi
   try {
     const bus = new Bus();
     const store = new FileLogStore(dir);
-    const voter = new RaftLog(bus.pipes("zB"), ["zA", "zB", "zC"], () => undefined, { store, tickMillis: 10 });
+    const voter = new RaftLog(bus.pipes("zB"), ["zA", "zB", "zC"], () => undefined, { store });
     await voter.ready();
     // A candidate asks for the vote; the reply follows the durable write.
     const replies: Uint8Array[] = [];
@@ -111,7 +111,7 @@ test("a voter restarted from its file store keeps its vote and does not vote twi
     // The term bump and the vote are two durable writes, both before the reply.
     assert.equal(store.writes, 2, "the term and the vote were durable before the reply");
     assert.deepEqual(await new FileLogStore(dir).load(), { term: 1, votedFor: "zA", entries: [] });
-    const restarted = new RaftLog(bus.pipes("zB"), ["zA", "zB", "zC"], () => undefined, { store: new FileLogStore(dir), tickMillis: 10 });
+    const restarted = new RaftLog(bus.pipes("zB"), ["zA", "zB", "zC"], () => undefined, { store: new FileLogStore(dir) });
     await restarted.ready();
     assert.equal(restarted.currentTerm(), 1);
     replies.length = 0;

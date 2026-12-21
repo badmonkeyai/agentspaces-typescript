@@ -621,3 +621,118 @@ test("rule two under the warrants: an admitted displaced holder's completion is 
   assert.equal(done.m.duplicateCompletions, 1, "m did the work too: counted once as a duplicate");
   assert.equal(done.refusedTakes, 0);
 });
+
+/**
+ * srad/person-subject.md (SPEC §7.5a "Person subjects", draft 2026-12-20), as Java's
+ * WarrantsIndexTest.aPersonGrantIsLookedUpOnlyAndNeverGivesAnAgentARight: a `person:` grant is looked up only. The
+ * lookup counts the live counted grant's roles that the counted book defines as custom roles with no permission, and
+ * no agent, peer or delegation is ever judged under the subject.
+ */
+test("a person grant is looked up only: personRoles counts its permission-free custom roles and no agent gains a right", () => {
+  const founder = Identity.generate();
+  const stranger = Identity.generate();
+  const iso = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
+  const ana = w.personSubject("https://login.example.org", "ana");
+  const grant = (subject: string, roles: string[], version: bigint, at: number, life = 7 * DAY) => w.signGrant({
+    group: GROUP, subject, roles, book: 1, version, issuedAt: `${at}:0:${founder.peerId}`, notBefore: iso(at),
+    notAfter: iso(at + life) }, founder);
+  const book = w.signBook({ group: GROUP, version: 1, issuedAt: `${NOW}:0:${founder.peerId}`, defaultPosture: "guarded",
+    roles: { analyst: { say: "Acknowledges alerts", grants: [] }, clerk: { say: "Writes the ledger", grants: ["write ledger own"] },
+      reader: { say: "Reads the ledger", grants: ["read ledger"] } },
+    spaces: { ledger: { posture: "closed" } } }, founder);
+
+  const bookless = new w.WarrantsIndex(GROUP, founder.peerId);
+  bookless.offerGrant(grant(ana, ["analyst"], 1n, NOW), NOW);
+  assert.deepEqual([...bookless.personRoles(ana, NOW)], [], "no book: no role");
+
+  const index = new w.WarrantsIndex(GROUP, founder.peerId);
+  index.offerBook(book, NOW);
+  index.offerGrant(grant(ana, ["analyst", "clerk", "reader"], 1n, NOW), NOW);
+  assert.deepEqual([...index.personRoles(ana, NOW)], ["analyst"], "a role carrying a permission never counts for a person");
+  assert.throws(() => index.personRoles(w.peerSubject(stranger.peerId), NOW), /person/);
+  assert.equal(index.heldUntil(ana), NOW + 7 * DAY);
+  assert.equal(index.heldUntil(w.peerSubject(stranger.peerId)), null);
+
+  // never an acting subject: no peer, agent or delegation is judged under it
+  for (const agent of [`${stranger.peerId}/ana`, `${stranger.peerId}/${w.PEER_ASKS}`, `${founder.peerId}/app`]) {
+    assert.ok(!index.subjectsOf(agent, NOW).includes(ana), agent);
+  }
+  const agent = `${stranger.peerId}/ana`;
+  assert.ok(!index.roles(agent, NOW).includes("analyst") && !index.roles(agent, NOW).includes("clerk"));
+  assert.equal(index.judge(agent, w.WRITE, "ledger", JOB, true, {}, NOW).permitted, false, "no write");
+  assert.equal(index.judge(agent, w.TAKE, "ledger", JOB, false, {}, NOW).permitted, false, "no take");
+  assert.equal(index.peerReads(stranger.peerId, "ledger", NOW), false, "no read");
+  assert.equal(index.standing(stranger.peerId, NOW), "none", "no standing");
+  assert.ok(!index.officers(NOW).includes(ana), "never an officer");
+
+  const later = NOW + MINUTE;
+  index.offerGrant(grant(ana, [], 2n, later), later);
+  assert.deepEqual([...index.personRoles(ana, later)], [], "revoked");
+  const other = w.personSubject("https://login.example.org", "bo");
+  index.offerGrant(grant(other, ["analyst"], 1n, NOW, DAY), NOW);
+  assert.deepEqual([...index.personRoles(other, NOW + DAY - 1)], ["analyst"]);
+  assert.deepEqual([...index.personRoles(other, NOW + DAY + 1)], [], "expired");
+});
+
+test("the signer writes a person grant of a permission-free role, refuses a permission-bearing one, and never hints it", () => {
+  const { clock, f, m } = group();
+  f.warrants!.writeBook({
+    defaultPosture: "guarded",
+    roles: { analyst: { say: "Acknowledges alerts", grants: [] }, worker: { say: "Takes jobs", grants: ["take jobs any"] } },
+    spaces: { jobs: { posture: "guarded" } },
+  });
+  const ana = w.personSubject("https://login.example.org", "ana");
+  assert.throws(() => f.warrants!.grant(ana, ["worker"]), /person/, "a role carrying a permission is refused");
+  assert.throws(() => f.warrants!.grant(ana, ["member"]), "a built-in role is undecodable for a person");
+  const granted = f.warrants!.grant(ana, ["analyst"]);
+  m.hear(f);
+  assert.deepEqual([...m.warrants!.index.personRoles(ana, clock.millis)], ["analyst"], "the member's replica looks it up");
+  for (const value of [f.warrants!.publishedHint, m.warrants!.publishedHint]) {
+    assert.ok(value === null || w.readHint(value).every((g) => !w.isPersonSubject(g.subject)));
+  }
+  // a configured person grant is never carried in the hint
+  const clock2 = { millis: clock.millis };
+  const carrier = new Member(clock2);
+  const warrants = carrier.enableWarrants({ founder: f.identity.peerId, grants: [granted] });
+  assert.deepEqual(warrants.sourced, [], "a person grant is no source of the roles hint");
+  assert.equal(warrants.publishedHint, null);
+});
+
+/**
+ * Task 3fd3cc49 (SPEC §7.5a "Revocations", draft 2026-12-20), as Java's
+ * WarrantedSpaceTest.aRevocationIsKeptUntilTheRevokedGrantWouldHaveExpired: a 30-day grant revoked at once; a replica
+ * that joins at day 29 still receives the revocation and the subject holds nothing there; at day 31 both lapsed.
+ */
+test("a revocation is kept until the revoked grant would have expired (3fd3cc49)", () => {
+  const { clock, f, x } = group();
+  writeBook(f);
+  const subject = w.peerSubject(x.identity.peerId);
+  const month = f.warrants!.grant(subject, ["worker"], w.MAX_GRANT_LIFETIME_MILLIS);
+  clock.millis += MINUTE;
+  const revocation = f.warrants!.revoke(subject);
+  assert.ok(revocation.revokes);
+  assert.ok(revocation.notAfterNanos >= month.notAfterNanos, "it lives as long as the grant it revokes");
+  assert.ok(revocation.notAfterNanos - revocation.notBeforeNanos <= BigInt(w.MAX_GRANT_LIFETIME_MILLIS) * 1_000_000n);
+  const plain = f.warrants!.revoke(w.peerSubject(Identity.generate().peerId));
+  assert.equal(plain.notAfterNanos - plain.notBeforeNanos, BigInt(w.DEFAULT_GRANT_LIFETIME_MILLIS) * 1_000_000n,
+    "with nothing held, at least the default 7 days");
+
+  // a replica that joins later receives what the founder still holds: its store after the collection sweep
+  const joinAfter = (days: number): Member => {
+    clock.millis += days * DAY;
+    f.collectTombstones();
+    const joined = new Member(clock);
+    joined.enableWarrants({ founder: f.identity.peerId });
+    joined.restoreSnapshot(f.exportSnapshot());
+    return joined;
+  };
+  const fresh = joinAfter(29);
+  const counted = fresh.warrants!.index.grant(subject, clock.millis);
+  assert.ok(counted !== null && counted.revokes, "day 29: the fresh replica counts the revocation");
+  assert.ok(!fresh.warrants!.roles(`${x.identity.peerId}/app`).includes("worker"));
+
+  const later = joinAfter(2);
+  assert.ok(later.warrants!.index.book(clock.millis) !== null, "the book still reaches it");
+  assert.equal(later.warrants!.index.grant(subject, clock.millis), null, "day 31: both lapsed with the grant's expiry");
+  assert.ok(!later.warrants!.roles(`${x.identity.peerId}/app`).includes("worker"));
+});

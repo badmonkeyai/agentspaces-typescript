@@ -60,7 +60,9 @@ async function council(): Promise<{ voters: Voter[]; client: Peer; net: MemoryNe
         peer.acceptChannel(channel); // the dialing side treats it as an inbound link: frames flow both ways
       }
     }
-    const host = new OrderedLogHost(peer, "jobs", members, { residency: SERVICE, tickMillis: 20, random: Math.random });
+    // Driven by hand (tick()), five to nine ticks to an election, with the lease guard and lease on a 250 ms base, the
+    // Raft heartbeat: at a 20 ms base the guard stood a leader down on any 100 ms stall of a loaded machine.
+    const host = new OrderedLogHost(peer, "jobs", members, { residency: SERVICE, handPeriodMillis: 250, random: Math.random });
     await host.ready();
     voters.push({ peer, host, stop: () => { host.close(); close(); peer.close(); } });
   }
