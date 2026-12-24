@@ -80,7 +80,7 @@ export type DataQueryClientOptions = {
   /** The agent the queries are written as (v0.1.13); default the peer-signed `requester`. */
   agent?: AgentIdentity | null;
   /**
-   * Whether `items` through a card checks typed answers (srad/a2ui-remix.md §6.8, Phase C decision 2); default true.
+   * Whether `items` through a card checks typed answers (SPEC §6.1a, "Resolving and trust"); default true.
    * `false` opts every read out; `items(..., { check: false })` opts one out.
    */
   checkSchemas?: boolean;
@@ -160,7 +160,7 @@ export class DataQueryClient {
    * Read the answer with `itemsOf` or `valuesOf`, which read both forms. `schema`
    * names one of the card's `conformsTo` schemas (`schema:<iri>@<version>` in `accepts`).
    *
-   * A typed answer is checked by default (srad/a2ui-remix.md §6.8, Phase C decision 2) with `SchemaCards.check`
+   * A typed answer is checked by default (SPEC §6.1a, "Resolving and trust") with `SchemaCards.check`
    * (`checked`): the result entry's verified writer against the card's issuer, the schema against the card's
    * `conformsTo`, the digest against a verified schema card, and each item against the schema (an aggregate's
    * items are not checked as records). A result with an `issuer`, `not-declared` or `digest` finding is refused:
@@ -174,7 +174,7 @@ export class DataQueryClient {
     const card = typeof asset === "string" ? null : asset;
     let fetched: Fetched | null;
     if (schema !== null) {
-      // srad/a2ui-remix.md §6.3.6 L4: name one of the data card's schemas; the provider answers in it
+      // `accepts` (SPEC §6.1a): name one of the data card's schemas; the provider answers in it
       // or refuses with the errorCode unknown-schema
       const accepts = [ITEMS, acceptSchema(schema)];
       fetched = card === null ? await this.fetch(String(asset), parameters, timeout, accepts)

@@ -623,7 +623,7 @@ test("rule two under the warrants: an admitted displaced holder's completion is 
 });
 
 /**
- * srad/person-subject.md (SPEC §7.5a "Person subjects", draft 2026-12-20), as Java's
+ * Person subjects (SPEC §7.5a "Person subjects", draft 2026-12-20), as Java's
  * WarrantsIndexTest.aPersonGrantIsLookedUpOnlyAndNeverGivesAnAgentARight: a `person:` grant is looked up only. The
  * lookup counts the live counted grant's roles that the counted book defines as custom roles with no permission, and
  * no agent, peer or delegation is ever judged under the subject.

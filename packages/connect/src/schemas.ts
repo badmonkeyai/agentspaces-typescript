@@ -15,7 +15,7 @@
  */
 
 /**
- * Schema cards (SPEC §6.1a; srad/a2ui-remix.md §6.3.5 and §6.3.6 L5), the twin of
+ * Schema cards (SPEC §6.1a, "Schema cards and data cards"), the twin of
  * agentspaces-connect-core's `SchemaCard`, `SchemaCards`, `SchemaCards.Server` and
  * `SchemaRenderings`, and of a connector host's schema runtime:
  *
@@ -32,7 +32,7 @@
  *
  * A TypeScript peer holds the canonical forms JSON Schema, Malli (canonical EDN), Avro (the
  * Parsing Canonical Form with logical types kept), Iceberg and CSVW (canonical JSON), with Java's
- * digests and Java's JSON Schema mappings (`forms.ts`, srad/a2ui-remix.md §6.8): it verifies a card
+ * digests and Java's JSON Schema mappings (`forms.ts`; SPEC §6.1a, "Canonical forms"): it verifies a card
  * in any of them and checks items through the JSON Schema it maps to, and a host publishes a
  * `Schema` in any of them. A card whose canonical form is Parquet or Turtle is `unresolved` here,
  * as on a Java peer whose classpath lacks the form, and its data stands unchecked. Portable: no
@@ -373,7 +373,7 @@ export class SchemaCards {
    * The cards to try: those of the reference's digest, or, with no digest named, all of them unless the group
    * publishes the IRI and version under two digests (a conflict, reported once; then null).
    *
-   * Java's T2 (srad/a2ui-remix.md §10.38): the digests counted are those of the cards live now (the ones `cards`
+   * As in Java's `SchemaCards`, the digests counted are those of the cards live now (the ones `cards`
    * lists, which lapse with their leases), and only those whose card verifies, judged again on each resolve. A
    * conflict clears once the stale card lapses (and is reported again if it returns), and an unreadable or forged
    * card of a trusted issuer raises no conflict of its own.
@@ -715,8 +715,8 @@ export const UNTRUSTED: ReadonlySet<string> = new Set(["issuer", "not-declared",
 export const UNTRUSTED_RESULT = "untrusted-result";
 
 /**
- * A typed result as a reader's default check leaves it (srad/a2ui-remix.md §6.8, Phase C decision 2), the rule of the
- * feed's `AssetBindings.checked`: `SchemaCards.check` with the result entry's verified writer as the issuer, the queried
+ * A typed result as a reader's default check leaves it (SPEC §6.1a, "Resolving and trust"), the rule
+ * every reader of typed results applies: `SchemaCards.check` with the result entry's verified writer as the issuer, the queried
  * card as the data card, and an aggregate's items not checked as records. A result with an `issuer`, `not-declared` or
  * `digest` finding is refused whole (no items, `errorCode` `untrusted-result`); an item with a `schema` finding is left
  * out and the others stand; `unresolved` stands. A text-row or failed result passes as it came.

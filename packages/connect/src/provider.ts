@@ -105,7 +105,7 @@ export interface AssetProvider {
    * answers typed lists `items` in its cards' `results` access key.
    *
    * `schema` is the schema the asker named in `accepts` as `schema:<iri>@<version>`
-   * (srad/a2ui-remix.md §6.3.6 L4), one the card lists in `conformsTo`; absent, the
+   * (SPEC §6.1a), one the card lists in `conformsTo`; absent, the
    * provider answers in the first of its `conformsTo`. A provider that cannot answer in it
    * answers `itemsFailed(schema, "unknown-schema", ...)`. One that ignores the argument (a
    * provider of one schema) is held to it as Java's default method holds it: the runtime

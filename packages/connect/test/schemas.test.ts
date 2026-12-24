@@ -15,7 +15,7 @@
  */
 
 /**
- * Data cards and schema cards from TypeScript (srad/a2ui-remix.md §6.3.5, §6.3.6 L5, §10.21):
+ * Data cards and schema cards from TypeScript (SPEC §6.1a, "Schema cards and data cards"):
  * the views parse as Java's do, `accepts` names a schema and moves the hash, the renderings are the
  * bytes Java writes (`test/vectors/`, written by `SchemaRenderings` and `SchemaCards.digest` of
  * agentspaces-connect-core 0.8.0 over `claim.schema.json`), and over in-memory peers a TypeScript
@@ -168,7 +168,7 @@ test("a forged answer, a bundle and an unknown canonical form", async () => {
   const honest = new SchemaCards(none, { querier: async () => canonicalJson(ORDER) });
   const resolved = (await honest.verify(card))!;
   assert.ok(resolved.checks);
-  // Parquet and Turtle stay Java's (srad/a2ui-remix.md §6.8)
+  // Parquet and Turtle stay Java's: a TypeScript reader leaves them unresolved
   const parquet = "application/vnd.apache.parquet.schema";
   const parquetCard = SchemaCard.card({ group: "zG", issuer: "zI", nowMillis: 0, ttlSeconds: 60, name: "Order",
     ref: new SchemaRef("urn:x", "1", "sha256:00"), form: parquet });
@@ -282,7 +282,7 @@ test("a TypeScript host serves a typed asset and its schema cards and a reader r
     assert.deepEqual((await resolver.check(first.result, card, rogue.identity.peerId)).map((f) => f.kind), ["issuer"]);
 
     // a rogue publishes the same IRI and version under another digest, but serves no document: its card never
-    // verifies, so it raises no conflict (Java's T2, srad/a2ui-remix.md §10.38) and the host's card resolves; a
+    // verifies, so it raises no conflict (as in Java) and the host's card resolves; a
     // conflict between two verifying cards is default-check.test.ts's
     const forgedRef = new SchemaRef("urn:example:OrderV2", "2", schemaDigest({ ...ORDER_V2, required: [] }));
     rogue.publishAd("AssetCard", SchemaCard.card({ group: GROUP, issuer: rogue.identity.peerId, nowMillis: rogue.now(),

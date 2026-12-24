@@ -65,7 +65,7 @@ export const ITEMS = "items";
 export const RESULTS = "results";
 /**
  * The prefix of an `accepts` entry that names the schema an asker wants its items in (SPEC §6.1a,
- * srad/a2ui-remix.md §6.3.6 L4): `schema:<iri>@<version>`, one of the data card's `conformsTo`.
+ * "Schema cards and data cards"): `schema:<iri>@<version>`, one of the data card's `conformsTo`.
  */
 export const SCHEMA_ACCEPT = "schema:";
 /** The `errorCode` of a provider that cannot answer in the schema the asker named in `accepts`. */

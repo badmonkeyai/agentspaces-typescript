@@ -98,7 +98,7 @@ test("a record that breaks a bound is refused (SR-3)", () => {
   assert.throws(() => a2ui.workingOn({ agent: "a", since: at, files: ["a\\b"] }), /path must be relative/);
 });
 
-test("version 3 carries a desk's request or a person's answer, and older versions neither (srad/cards.md slice 6.4)", () => {
+test("version 3 carries a desk's request or a person's answer, and older versions neither (SPEC §6.1a.7, the confirm block)", () => {
   const at = "2026-11-10T09:00:00Z";
   const ask = { invocationId: "inv-7", question: "Refund 250?" };
   const line = a2ui.chatMessage({ schemaVersion: 3, id: "m", key: "leads", at, confirm: ask });

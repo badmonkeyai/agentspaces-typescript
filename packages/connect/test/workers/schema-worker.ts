@@ -16,7 +16,7 @@
 
 /**
  * The Node worker of the Java cross-language schema card test (agentspaces-connect-core
- * `SchemaCardsCrossLanguageTest`; srad/a2ui-remix.md §6.3.6 L5, §10.21). It dials a Java seed over tcp
+ * `SchemaCardsCrossLanguageTest`). It dials a Java seed over tcp
  * and joins by the founding.
  *
  * `read <asset>`: finds the asset's data card, queries typed items through it, resolves and verifies the
@@ -27,7 +27,7 @@
  * `serve <asset>`: runs a TypeScript `ConnectorHost` whose typed asset conforms to two JSON Schemas and
  * publishes and answers their schema cards; prints `up` and stops on `stop` from stdin.
  *
- * The canonical forms (srad/a2ui-remix.md §6.8, agentspaces-connect-schemas `SchemaFormsCrossLanguageTest`), each
+ * The canonical forms (SPEC §6.1a, "Canonical forms"; agentspaces-connect-schemas `SchemaFormsCrossLanguageTest`), each
  * reading `request.json` in a directory the Java test writes (`vectors`: `{file, form}`; `schemas`: `{name, iri,
  * form, file}`):
  *

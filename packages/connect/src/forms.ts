@@ -15,8 +15,8 @@
  */
 
 /**
- * The canonical forms of a schema card a TypeScript peer holds (SPEC §6.1a; srad/a2ui-remix.md §6.3.6 L2,
- * L3 and §6.8 L10), the twins of agentspaces-connect-core's `SchemaForms` and `Edn` and
+ * The canonical forms of a schema card a TypeScript peer holds (SPEC §6.1a, "Canonical forms";
+ * `REGISTRY.md` §5), the twins of agentspaces-connect-core's `SchemaForms` and `Edn` and
  * agentspaces-connect-schemas' `AvroForm`, `IcebergForm` and `CsvwForm`:
  *
  * - JSON Schema 2020-12 (`application/schema+json`): canonical JSON (RFC 8785);
@@ -97,7 +97,7 @@ export class Keyword {
 }
 
 /**
- * The reader's bounds (SPEC §6.1a, Java's `Edn.MAX_DEPTH` and `Edn.MAX_BYTES`; srad/a2ui-remix.md §10.37): a
+ * The reader's bounds (SPEC §6.1a, Java's `Edn.MAX_DEPTH` and `Edn.MAX_BYTES`): a
  * document past 1 MiB of UTF-8, or nested deeper than 64 levels (each list, vector, map, set, tagged element and
  * `#_` discard is a level), is refused with an `Error`, never a stack overflow.
  */

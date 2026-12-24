@@ -31,7 +31,7 @@
  * conventions, v0.1.38; `hitl.ts`). `withdrawResults(asset)` takes this
  * connector's live results for an asset back after a source change (CC-L-09), and
  * an answer whose asset changed while it was read is answered again
- * (srad/a2ui-remix.md §10.22, L12).
+ * (at most `ANSWER_RETRIES` times, then the last answer stands briefly).
  *
  * Every bound here is a per-message size or a per-source retention exposed
  * as an option; nothing caps the fleet.
@@ -103,7 +103,7 @@ export type ConnectorOptions = {
 /** How many times a query is answered again when its asset changed while it was answered (§10.22). */
 export const ANSWER_RETRIES = 3;
 /**
- * srad/a2ui-remix.md §6.8 L12: the longest lease of the answer that stands after `ANSWER_RETRIES`, when its asset
+ * The longest lease of the answer that stands after `ANSWER_RETRIES`, when its asset
  * changed while each answer was read (`ConnectorRuntime.CAPPED_ANSWER_LEASE`). A burst of changes then leaves no
  * stale answer beyond it.
  */
@@ -143,7 +143,7 @@ export class ConnectorRuntime {
   /** This connector's live query results by asset, so a source change can withdraw them (CC-L-09). */
   private readonly resultsByAsset = new Map<string, Issued[]>();
   /**
-   * srad/a2ui-remix.md §10.22: each asset's change count, bumped by `withdrawResults`. An answer notes it before it
+   * Each asset's change count, bumped by `withdrawResults`. An answer notes it before it
    * reads the source and looks again once its result is registered: a change that landed in between found nothing
    * yet to withdraw, so the answer withdraws its own result and answers again.
    */
@@ -345,7 +345,7 @@ export class ConnectorRuntime {
       let result = this.bounded(await this.negotiate(query, hash), query, hash);
       this.executed += 1;
       let issued = this.track(query.asset, taken.complete(result, freshness), freshness);
-      // srad/a2ui-remix.md §10.22: a change that landed between the read and the registration withdrew nothing of
+      // A change that landed between the read and the registration withdrew nothing of
       // this answer, which would then serve every identical query for its whole lease. Withdraw it and answer
       // again, a bounded number of times.
       for (let retry = 1; issued !== null && this.changeCount(query.asset) !== seen; retry++) {
@@ -379,7 +379,7 @@ export class ConnectorRuntime {
   /**
    * SPEC §6.1a: typed items when the asker accepts them and the provider answers typed; text rows
    * otherwise, written only for an asker that accepts no other form. `accepts` may name one of the
-   * data card's schemas as `schema:<iri>@<version>` (srad/a2ui-remix.md §6.3.6 L4): the answer is in
+   * data card's schemas as `schema:<iri>@<version>` (SPEC §6.1a): the answer is in
    * that schema, or a refusal with `unknown-schema`; a schema the card does not list in `conformsTo`
    * is refused before the provider runs. The entry asks for typed items, so it implies `items`.
    */

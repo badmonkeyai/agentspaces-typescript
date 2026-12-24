@@ -114,7 +114,7 @@ export const PEER_PREFIX = "peer:";
 export const AGENT_PREFIX = "agent:";
 export const DELEGATION_PREFIX = "delegation:";
 /**
- * The prefix of a person subject (srad/person-subject.md; SPEC §7.5a "Person subjects", draft 2026-12-20): `person:`
+ * The prefix of a person subject (SPEC §7.5a "Person subjects", draft 2026-12-20): `person:`
  * and the SHA-256, in lower-case hex, of the UTF-8 text `issuer|sub`. Looked up only: a person never acts on the
  * fabric, so no agent is judged under it.
  */
@@ -1778,7 +1778,7 @@ export class WarrantsIndex {
   }
 
   /**
-   * WarrantsIndex.personRoles (srad/person-subject.md; SPEC §7.5a "Person subjects", draft): of the counted grant of a
+   * WarrantsIndex.personRoles (SPEC §7.5a "Person subjects", draft): of the counted grant of a
    * `person:` subject, when it is live, each role the counted book defines as a custom role carrying no permission
    * ({@link personRole}). A lookup only: no agent, peer or delegation is judged under a person subject
    * ({@link subjectsOf}), so a person grant admits no write, take or read, gives no standing and never rides the hint.
@@ -2439,7 +2439,7 @@ export type WarrantsOptions = {
   founder?: string;
   /** GrantSource: `aspace:roles` texts (base64url of 1 to 4 signed grants), or grants already read. */
   grants?: readonly (string | RoleGrant)[];
-  /** Hint keys beside `aspace:join` whose delegated credentials prove `delegation:` subjects (D25, `bma.credential`). */
+  /** Hint keys beside `aspace:join` whose delegated credentials prove `delegation:` subjects (D25; for example a platform's own hint key, configured by the caller). */
   credentialHints?: readonly string[];
 };
 
@@ -2463,7 +2463,7 @@ export class Warrants {
     const grants: RoleGrant[] = [];
     for (const g of options.grants ?? []) {
       for (const grant of typeof g === "string" ? parseGrants(g, "the configured grant") : [g]) {
-        // a person: grant never rides the roles hint (srad/person-subject.md decision 3)
+        // a person: grant never rides the roles hint (SPEC §7.5a, "Person subjects")
         if (grant.group === host.group && grant.verifies() && !grants.some((h) => h.key() === grant.key())
             && !isPersonSubject(grant.subject)) {
           grants.push(grant);
@@ -2882,7 +2882,7 @@ export class Warrants {
 
   /**
    * GroupWarrants.grant: signs and writes a grant, under a lease that ends at its `notAfter`. A `person:` grant names
-   * custom roles without permissions only (srad/person-subject.md decision 3); an empty `roles` revokes ({@link revoke}).
+   * custom roles without permissions only (SPEC §7.5a, "Person subjects"); an empty `roles` revokes ({@link revoke}).
    */
   grant(subject: string, roles: readonly string[], lifetimeMillis = DEFAULT_GRANT_LIFETIME_MILLIS): RoleGrant {
     const now = this.host.now();
@@ -2926,7 +2926,7 @@ export class Warrants {
   }
 
   /**
-   * A `person:` grant names custom roles only (srad/person-subject.md decision 3): the signer refuses a role the counted
+   * A `person:` grant names custom roles only (SPEC §7.5a, "Person subjects"): the signer refuses a role the counted
    * book gives permissions, since a person never acts on the fabric. A built-in role is refused by the record itself.
    */
   private refusePermissionBearing(subject: string, roles: readonly string[], now: number): void {

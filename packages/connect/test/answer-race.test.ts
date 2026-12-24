@@ -15,7 +15,7 @@
  */
 
 /**
- * Withdrawing cached answers (CC-L-09) and the answer race (srad/a2ui-remix.md §10.22, L12; review r3 P2),
+ * Withdrawing cached answers (CC-L-09) and the answer race (a change that lands while an answer is read, and the retry cap),
  * the port of Java's `ConnectorAnswerRaceTest`. No sleeps: the provider reads the source and holds its
  * answer on a promise; the test adds a row and calls `withdrawResults`, as a records provider does on a
  * change, then releases it. A query for another key, answered by the same serial loop, marks the end of

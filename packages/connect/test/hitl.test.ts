@@ -15,7 +15,7 @@
  */
 
 /**
- * The source gate (SPEC §6.1a conventions, v0.1.38; srad/a2ui-remix.md review r3 P1), the port of
+ * The source gate (SPEC §6.1a conventions, v0.1.38, "A desk of people"), the port of
  * Java's `ApprovalGate` and Python's `hitl.ApprovalGate`: an operation whose card names a desk in
  * `hitl.<op>` runs only with that desk's approval, used once, for these arguments, while valid, and
  * only as the desk's own issuer decided it. An operation naming no desk runs as before.

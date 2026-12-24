@@ -20,7 +20,7 @@
  * CBOR; each malformed text is refused at its position with Java's expected token; each book and grant decodes to
  * exactly its bytes and verifies, or is undecodable, refused by its signer's standing, or expired at the judging
  * instant, as `warrants_cases` says; and the roles hint carries `warrants_role_grant_cbor`. The file must hold all 20
- * entries (the 19 of annex I.10 and `warrants_role_grant_person_cbor`, srad/person-subject.md): a missing one fails.
+ * entries (the 19 of annex I.10 and `warrants_role_grant_person_cbor`, SPEC §7.5a "Person subjects"): a missing one fails.
  */
 
 import assert from "node:assert/strict";

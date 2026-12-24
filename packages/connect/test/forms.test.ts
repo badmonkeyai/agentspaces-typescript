@@ -15,7 +15,7 @@
  */
 
 /**
- * The canonical forms a TypeScript peer holds (srad/a2ui-remix.md §6.8: Malli, Avro with L10, Iceberg and CSVW
+ * The canonical forms a TypeScript peer holds (SPEC §6.1a, "Canonical forms": Malli, Avro with its logical types, Iceberg and CSVW
  * beside JSON Schema): every vector in `test/vectors/forms/` digests, canonicalizes and maps to JSON Schema exactly
  * as Java's `SchemaForms` does (`forms.json` was written by Java), an Avro logical type reaches the digest,
  * canonical EDN refuses what it must, a whole double bound renders in Malli as Java renders it (`1.0`,
@@ -100,7 +100,7 @@ test("canonical EDN refuses what is not EDN", () => {
   }
 });
 
-// srad/a2ui-remix.md §10.37 (S5), SPEC §6.1a: the same bounds as Java's `Edn` and Python's reader
+// SPEC §6.1a: the same bounds as Java's `Edn` and Python's reader
 test("a document too deep or too long is refused cleanly", () => {
   assert.equal(EDN_MAX_DEPTH, 64);
   assert.equal(EDN_MAX_BYTES, 1_048_576);
