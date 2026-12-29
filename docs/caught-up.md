@@ -1,7 +1,5 @@
 # Knowing when a replica has caught up
 
-Written for: TypeScript and JavaScript developers who build with @agentspaces/client.
-
 A space opened after a restart starts empty, or with what it kept, and anti-entropy fills it over later rounds. `space.replicaState()` says whether the fill is done: `CATCHING_UP` until a member that holds the space covers this replica, then `CAUGHT_UP`. A program that reads a space at start and acts on what it does not find waits first:
 
 ```ts

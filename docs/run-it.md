@@ -1,7 +1,5 @@
 # Run it
 
-Written for: TypeScript and JavaScript developers who build with @agentspaces/client.
-
 ```
 npm install
 npm test                # tsc + golden vectors via node --test

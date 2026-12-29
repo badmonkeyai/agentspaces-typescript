@@ -1,7 +1,7 @@
 # @agentspaces/webrtc
 
 The `webrtc` binding of the AgentSpaces JavaScript client: a direct, encrypted, authenticated link
-between two members no one can dial — two browsers, or a browser and a JVM peer — over one WebRTC
+between two members no one can dial (two browsers, or a browser and a JVM peer) over one WebRTC
 data channel, with signalling carried over the fleet itself and attestation by the DTLS fingerprint
 each side signs. It runs over the global `RTCPeerConnection` in a browser and over
 [`node-datachannel`](https://www.npmjs.com/package/node-datachannel)'s polyfill on Node; when

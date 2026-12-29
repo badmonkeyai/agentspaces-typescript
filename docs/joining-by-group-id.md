@@ -1,7 +1,5 @@
 # Joining by GroupID
 
-Written for: TypeScript and JavaScript developers who build with @agentspaces/client.
-
 A group founded with `foundGroup(...)` (SPEC sections 4.4 and 5.1) has a
 self-certifying id: the hash of its signed founding document. A peer that
 knows only that id and a seed endpoint joins with

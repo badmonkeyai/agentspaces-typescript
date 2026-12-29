@@ -57,7 +57,9 @@ export const ASSET_INVOKE_VERSION = 1;
 export type InvokeError = "unknown-operation" | "bad-params" | "refused-scope" | "target-error" | "timeout"
   // the source gate's rules (SPEC §6.1a conventions, v0.1.38; `hitl.ts`)
   | "approval-required" | "approval-used" | "approval-desk" | "approval-pending" | "approval-refused"
-  | "approval-mismatch" | "approval-expired";
+  | "approval-mismatch" | "approval-expired"
+  // the provider cannot answer now and the asker may try again (SPEC §6.1a), such as a replica still catching up
+  | "unavailable";
 
 /** The result form of typed items, the value an asker names in `accepts` (SPEC §6.1a). */
 export const ITEMS = "items";

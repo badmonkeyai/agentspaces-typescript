@@ -1,7 +1,5 @@
 # Exact work selection and local snapshots
 
-Written for: TypeScript and JavaScript developers who build with @agentspaces/client.
-
 `takeEntry` accepts an optional `exactEntryId` argument (before the template
 matcher and the bid function). Selection always
 filters by the group's space ID, uses the effective renewed write lease, and

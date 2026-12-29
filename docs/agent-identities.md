@@ -1,7 +1,5 @@
 # Agents of their own (v0.1.13)
 
-Written for: TypeScript and JavaScript developers who build with @agentspaces/client.
-
 A TypeScript peer can give each agent a key of its own, certified by the peer and
 renewed at half-life, so the fleet stores its work `AGENT_ATTESTED` (SPEC §4.2).
 Certificates are judged at the signing time of what they certify.

@@ -1,7 +1,5 @@
 # Bootstrap and invite keys
 
-Written for: TypeScript and JavaScript developers who build with @agentspaces/client.
-
 A beacon serves a
 signed JSON document (`/.well-known/agentspaces/beacon.json`) listing, per
 group, its self-certifying founding advertisement and its seeds; `bootstrap`

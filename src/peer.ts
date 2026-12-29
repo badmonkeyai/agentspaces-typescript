@@ -364,6 +364,8 @@ export const WAKE_KEEP_MILLIS = 90_000;
 export const SEED_STAGGER_MILLIS = 250;
 /** The most seed dials of one round in flight at once (a seed name may expand to many addresses), as Rust, Python and Ruby. */
 export const SEED_DIALS_IN_FLIGHT_MAX = 16;
+/** Fail-back (SPEC v0.1.44 §9.4): the longest wait between two dials of the first seed that it did not answer. */
+export const FAILBACK_MOST_MILLIS = 300_000;
 /** The due-work task that judges the dialed link by the dead-seed rule. */
 const SEED_LINK_TASK = "seed-link";
 /** The task that re-leases this peer's self-advertisement while a dialed link holds (see {@link SELF_AD_REFRESH_MILLIS}). */
@@ -882,6 +884,21 @@ export class Peer {
   reconnectIntervalMs = 5000;
   /** This peer's position in the redial table (owner decision 1 of 2026-11-23); a test installs one with a fixed spread. */
   redialTable = new RedialTable();
+  /**
+   * Fail-back (SPEC v0.1.44 §9.4, owner decision 2026-12-28): how long after its link went to a seed other than the
+   * first this peer dials the first seed again (30 s). Each miss doubles the wait, up to {@link FAILBACK_MOST_MILLIS};
+   * once the first seed answers, the link moves back to it. A beacon lists every listening member as a seed, so without
+   * this a peer whose first seed restarted stayed on whichever member answered for good, and the first seed held no link
+   * to it.
+   */
+  failbackAfterMs = 30_000;
+  /** Dials of the first seed made while the link went to a later one, and links moved back to it. */
+  failbackDials = 0;
+  failbacks = 0;
+  private failbackTimer: unknown = null;
+  private failbackWaitMs = 0;
+  /** Bumped by every link this peer adopts: a fail-back dial whose link changed meanwhile is closed unused. */
+  private failbackAttempt = 0;
   /**
    * Whether a lost link re-dials the seeds on its own. A host whose own durable timer owns every dial, as the
    * workers cell's alarm does, turns it off and dials again with `connectAny` (swarm retries, ROBUSTNESS.md §10.3 E5).
@@ -2385,6 +2402,7 @@ export class Peer {
 
   close(): void {
     this.running = false;
+    this.stopFailback();
     if (this.reconnectTimer !== null) {
       this.timers.clearTimeout(this.reconnectTimer); // a closed peer dials nothing more
       this.reconnectTimer = null;
@@ -4009,6 +4027,75 @@ export class Peer {
     this.loop.add(SEED_LINK_TASK, (now) => this.judgeSeedLink(now), this.seedHeardAt + LINK_QUIET_MILLIS);
     this.selfAdDue = this.linkSince + SELF_AD_REFRESH_MILLIS;
     this.loop.add(SELF_AD_TASK, (now) => this.reLeaseSelfAd(now), this.selfAdDue);
+    this.armFailback();
+  }
+
+  /** After a link came up: on a seed other than the first, the first fail-back dial waits {@link failbackAfterMs}. */
+  private armFailback(): void {
+    this.stopFailback();
+    this.failbackAttempt += 1;
+    if (this.seedIndex === 0 || this.seeds.length < 2) {
+      return; // on the first seed: nothing to dial
+    }
+    this.failbackWaitMs = this.failbackAfterMs;
+    this.scheduleFailback();
+  }
+
+  private scheduleFailback(): void {
+    const attempt = this.failbackAttempt;
+    const timer = this.timers.setTimeout(() => {
+      if (this.failbackTimer === timer) {
+        this.failbackTimer = null;
+        void this.failbackDue(attempt);
+      }
+    }, this.failbackWaitMs);
+    this.failbackTimer = timer;
+    unref(timer);
+  }
+
+  private stopFailback(): void {
+    if (this.failbackTimer !== null) {
+      this.timers.clearTimeout(this.failbackTimer);
+      this.failbackTimer = null;
+    }
+  }
+
+  /** Whether fail-back attempt `attempt` still stands: the same link, on a later seed, of a running peer. */
+  private failbackStands(attempt: number): boolean {
+    return attempt === this.failbackAttempt && this.running && this.channel !== null && this.seedIndex !== 0;
+  }
+
+  /**
+   * Dials the first seed. When it answers, its channel becomes the link: the old one is closed with no outage (its
+   * close finds a newer link and starts no redial), and the peer re-introduces itself and re-pulls as after a
+   * reconnect. On a miss the wait doubles. A channel that opens after the link changed is closed unused.
+   */
+  private async failbackDue(attempt: number): Promise<void> {
+    const first = this.seeds[0];
+    if (first === undefined || !this.failbackStands(attempt)) {
+      return;
+    }
+    this.failbackDials += 1;
+    let channel: FrameChannel;
+    try {
+      channel = await this.openSeed(first);
+    } catch {
+      if (this.failbackStands(attempt)) {
+        this.failbackWaitMs = Math.min(this.failbackWaitMs * 2, Math.max(FAILBACK_MOST_MILLIS, this.failbackAfterMs));
+        this.scheduleFailback();
+      }
+      return;
+    }
+    const old = this.channel;
+    if (!this.failbackStands(attempt) || this.seeds[0] !== first || old === null) {
+      channel.close();
+      return;
+    }
+    this.seedIndex = 0;
+    this.failbacks += 1;
+    this.adopt(channel, first); // the link is the first seed's from here: the old one's close is no loss
+    old.close();
+    this.linkUp(true);
   }
 
   /** When {@link SELF_AD_TASK} next re-issues the self-advertisement (monotonic). */

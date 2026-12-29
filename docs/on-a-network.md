@@ -1,9 +1,7 @@
 # On a network
 
-Written for: TypeScript and JavaScript developers who build with @agentspaces/client.
-
 The client refuses every carrier that is not in the wire encoding, and stays
-cautious in what it sends (ROBUSTNESS.md). SPEC section 9.1 defines the wire encoding, its annex I
+cautious in what it sends. SPEC section 9.1 defines the wire encoding, its annex I
 tabulates the vectors, and `test/wire-encoding-vectors.json` holds their bytes.
 
 - **Items.** `cbor.loads` accepts a document only in the one form its value
@@ -81,7 +79,7 @@ certificate, its actor's revocation, then its stamps.
 
 The peer counts a kind of `Envelope.Kind` this client does not speak in
 `peer.ignoredKinds`, and the reader goes on. A lost socket is a hiccup: the
-peer re-dials the seeds until `close()` (swarm retries, ROBUSTNESS.md §10.3 E5).
+peer re-dials the seeds until `close()` (swarm retries, SPEC §9.4).
 
 - Each round dials the seeds in list order, one start every 250 ms (RFC 8305).
   A refused dial starts the next at once. The first to answer wins, the seeds not

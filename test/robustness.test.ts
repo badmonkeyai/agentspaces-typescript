@@ -352,3 +352,70 @@ test("a seed that drops each link at once gets the backoff and no dial loop (swa
   const gaps = dials.slice(1).map((t, i) => t - dials[i]!);
   assert.ok(gaps.every((g) => g >= 90), `each dial waits its pause: ${gaps}`);
 });
+
+test("a peer that failed over moves its link back to its first seed once it listens again (SPEC v0.1.44 §9.4)", async () => {
+  const first = new FakeSeed();
+  const second = new FakeSeed();
+  await first.listen();
+  await second.listen();
+  const firstPort = first.port;
+  const peer = new Peer(Identity.generate(), GROUP);
+  peer.reconnectIntervalMs = 100;
+  peer.failbackAfterMs = 300;
+  try {
+    await peer.connectAny([{ host: "127.0.0.1", port: firstPort }, { host: "127.0.0.1", port: second.port }]);
+    assert.equal(peer.seedIndex, 0);
+    assert.ok(await until(() => first.kindsOn(0).length >= 2, 5000));
+    // The first seed goes away: the peer fails over to the second.
+    first.close();
+    assert.ok(await until(() => second.kindsOn(0).length >= 2, 5000), "failed over to the second seed");
+    assert.equal(peer.seedIndex, 1);
+    await new Promise((r) => setTimeout(r, 1000)); // fail-back dials the first seed meanwhile, and misses
+    assert.ok(peer.failbackDials >= 1, "the first seed was dialled while it was down");
+    assert.equal(peer.failbacks, 0);
+
+    // The first seed listens again: the link moves back to it, and the second seed's link closes.
+    const again = new FakeSeed();
+    await new Promise<void>((resolve) => again.server.listen(firstPort, "127.0.0.1", () => resolve()));
+    try {
+      assert.ok(await until(() => again.kindsOn(0).length >= 2, 10_000), "moved back to the first seed");
+      assert.equal(peer.seedIndex, 0);
+      assert.equal(peer.failbacks, 1);
+      assert.ok(await until(() => second.connections[0]!.destroyed || second.connections[0]!.readableEnded, 5000),
+        "the second seed's link is closed");
+      assert.deepEqual(again.kindsOn(0).slice(0, 2), ["RUMOR", "DIGEST"], "re-introduced and re-pulled");
+      // A frame the first seed addresses to the peer arrives: its PING is answered on the new link.
+      const seedId = Identity.generate();
+      const env = wire.envelope(GROUP, "PING", seedId.peerId, stamp(Date.now(), 1, seedId.peerId), wire.pingBody(7),
+        peer.identity.peerId);
+      again.connections[0]!.write(lengthPrefixed(wire.encodeFrame(env, seedId)));
+      assert.ok(await until(() => again.kindsOn(0).includes("ACK"), 5000), "the peer answers the first seed");
+      assert.equal(peer.reconnects, 1, "the fail-back is no reconnect: no outage");
+    } finally {
+      again.close();
+    }
+  } finally {
+    peer.close();
+    second.close();
+  }
+});
+
+test("a peer on its first seed never dials for a fail-back (SPEC v0.1.44 §9.4)", async () => {
+  const first = new FakeSeed();
+  const second = new FakeSeed();
+  await first.listen();
+  await second.listen();
+  const peer = new Peer(Identity.generate(), GROUP);
+  peer.failbackAfterMs = 100;
+  try {
+    await peer.connectAny([{ host: "127.0.0.1", port: first.port }, { host: "127.0.0.1", port: second.port }]);
+    await new Promise((r) => setTimeout(r, 800));
+    assert.equal(peer.seedIndex, 0);
+    assert.equal(peer.failbackDials, 0);
+    assert.equal(second.connections.length, 0, "the second seed was never dialled");
+  } finally {
+    peer.close();
+    first.close();
+    second.close();
+  }
+});

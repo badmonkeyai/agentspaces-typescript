@@ -95,7 +95,7 @@ on unattested links). TECH-SPEC §10.1, §10.3.
 
 ## Using it
 
-From a fleet file — the `agentspaces:` subtree of a Java fleet YAML, so one file describes both:
+From a fleet file (the `agentspaces:` subtree of a Java fleet YAML, so one file describes both):
 
 ```yaml
 agentspaces:
@@ -139,8 +139,8 @@ Electron and Tauri applications run the host in their Node or sidecar process th
 | `src/fleet.ts`, `src/cli.ts` | The fleet file (`parseFleet`, `startFleet`) and the CLI (`run`, `id`). |
 | re-exports of `@agentspaces/client/node` | `TcpListener`, `TcpDialer`, `FileKeyStore`, `loadOrCreateIdentity`, `nodeCrypto`. |
 
-The serving half itself — Java-format digests and deltas, `PULL_RESP`, `PING_REQ` relay, rumor
-forwarding across links, one session per link — is in the core `Peer` (`src/serving.ts` and the
+The serving half itself (Java-format digests and deltas, `PULL_RESP`, `PING_REQ` relay, rumor
+forwarding across links, one session per link) is in the core `Peer` (`src/serving.ts` and the
 `acceptChannel` path of `src/peer.ts`), so any host that accepts connections gets it.
 
 ## Requirements to tests

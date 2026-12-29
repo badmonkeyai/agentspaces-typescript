@@ -299,12 +299,16 @@ export function decided(space: Space, deskIssuer: string, invocationId: string):
  * The source gate (`ApprovalGate`): `refusal(card, invocation)` says why a call may not run, as
  * `<rule>: <detail>` with the rule one of `approval-required`, `approval-used`, `approval-desk`,
  * `approval-pending`, `approval-refused`, `approval-mismatch`, `approval-expired`; or null when it may.
- * A call that passes uses its approval up, so one approval runs one call. Decisions are read from each
+ * A call that passes uses its approval up, so one approval runs one call. `admit` is the same for a call
+ * about to run: its approval is held in flight, a second call on it meanwhile is `approval-pending`, and
+ * `settle` leaves it used when the answer is final or gives it back when it is not (the provider was
+ * `unavailable`), so a resend runs on it (owner approved 2026-12-28). Decisions are read from each
  * desk's space (`spaceOf(desk)`); a ticketed decision is used up in this process, as Java's gate without
  * ticket spaces does.
  */
 export class ApprovalGate {
   private readonly used = new Map<string, number>();
+  private readonly inFlight = new Set<string>();
   private readonly clock: () => number;
 
   constructor(readonly cards: () => Dict[], readonly spaceOfDesk: (desk: Dict) => Space,
@@ -319,6 +323,26 @@ export class ApprovalGate {
   }
 
   refusal(card: Dict, call: AssetInvocation): string | null {
+    return this.judge(card, call, false);
+  }
+
+  /** As `refusal`, for a call about to run: its approval is held until `settle`; settle every call admitted. */
+  admit(card: Dict, call: AssetInvocation): string | null {
+    return this.judge(card, call, true);
+  }
+
+  /** Settles an admitted call: a final answer leaves its approval used; one that is not final gives it back. */
+  settle(card: Dict, call: AssetInvocation, final: boolean): void {
+    const approval = String(call.params[PARAM] ?? "");
+    if (required(card, call.operation) === null || !this.inFlight.delete(approval)) {
+      return;
+    }
+    if (!final) {
+      this.used.delete(approval);
+    }
+  }
+
+  private judge(card: Dict, call: AssetInvocation, hold: boolean): string | null {
     const deskRef = required(card, call.operation);
     if (deskRef === null) {
       return null;
@@ -333,6 +357,9 @@ export class ApprovalGate {
       if (until < now) {
         this.used.delete(id);
       }
+    }
+    if (this.inFlight.has(approval)) {
+      return `approval-pending: the approval ${approval} runs a call now; ask again once it answers`;
     }
     if (this.used.has(approval)) {
       return `approval-used: the approval ${approval} ran a call already; one approval runs one call`;
@@ -355,6 +382,9 @@ export class ApprovalGate {
       return `approval-expired: the approval was valid until ${javaInstant(d.validUntilMs)}`;
     }
     this.used.set(approval, (d.validUntilMs ?? now + DEFAULT_VALIDITY_MS) + USED_GRACE_MS);
+    if (hold) {
+      this.inFlight.add(approval);
+    }
     return null;
   }
 }

@@ -1,7 +1,5 @@
 # The cross-language guarantee
 
-Written for: TypeScript and JavaScript developers who build with @agentspaces/client.
-
 The tests prove this client byte-identical against the SAME
 `agentspaces-spec/golden.json` (vendored here as `test/golden.json`) the Python client uses, generated from the
 Java codec by `tools/golden/GoldenVectors.java`: every encoding, and every

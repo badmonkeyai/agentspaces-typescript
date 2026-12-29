@@ -33,7 +33,7 @@ import test from "node:test";
 import { Identity, MemoryNetwork, Peer, Space, Template, capabilities, eq, settle } from "@agentspaces/client";
 import type { wire } from "@agentspaces/client";
 import { AssetChange, AssetInvocation, AssetInvocationResult, ConnectorRuntime, DataQueryClient, Item, Page, SchemaRef,
-  TableAssetProvider, answersItems, assetCard, assetCards, invoke, itemsOf, queryResult, scopeAuthorizer,
+  TableAssetProvider, answersItems, assetCard, assetCards, invoke, invokeFailed, itemsOf, queryResult, scopeAuthorizer,
   valuesOf } from "../src/index.js";
 import type { AssetProvider, Change, ItemsResult, MaterializingAssetProvider, StringMap } from "../src/index.js";
 
@@ -210,6 +210,64 @@ test("an invocation is taken once, its result written, the take completed; a ret
     await until(() => connector.repeated === 1);
     assert.equal(provider.reserved.length, 1, "the retry never reached the target");
     assert.equal(resultsFor(agent, result.invocationId).length, 1, "one result per invocationId");
+  } finally {
+    await stop();
+  }
+});
+
+test("an unavailable answer is judged again on a resend under the same id and lands once (task 13982aba)", async () => {
+  // As Java's ConnectorRuntime: `unavailable` is not final, so it is not remembered and its result lives 5 s. A page
+  // that resends the same submission while the provider catches up lands it once the provider is ready; the answer
+  // that ran is remembered, and so is a final failure.
+  const provider = orders();
+  const table = provider.invoke.bind(provider);
+  const ran: string[] = [];
+  let ready = false;
+  provider.invoke = async (asset, operation, params, invocationId) => {
+    if (params["sku"] === "BAD") {
+      ran.push(`failed:${invocationId}`);
+      return invokeFailed("target-error", "target", "no such sku");
+    }
+    if (!ready) {
+      ran.push(`unavailable:${invocationId}`);
+      return invokeFailed("unavailable", "provider", "the replica is still catching up");
+    }
+    ran.push(`ran:${invocationId}`);
+    return table(asset, operation, params, invocationId);
+  };
+  const { members: [page], connector, stop } = await fleet(provider, 1);
+  try {
+    await until(() => assetCards(page, "orders").length === 1);
+    const card = assetCards(page, "orders")[0]!;
+    const space = new Space(page, "data", null, "page");
+    const leaseOf = (id: string) => {
+      const found = space.entries(new Template<Dict>(AssetInvocationResult.schema, { invocationId: eq(id) }), 1);
+      assert.equal(found.length, 1, `one result for ${id}`);
+      return found[0]!.expiresAtMillis - Date.now();
+    };
+    const submission = "submit-1";
+    const first = await invoke(space, card, "reserve", { sku: "A-1", qty: "2" },
+      { timeoutMillis: 15_000, invocationId: submission });
+    assert.equal(first?.error, "unavailable");
+    assert.ok(leaseOf(submission) <= 5_000, "a result that is not final lives 5 s");
+
+    ready = true;
+    space.write(new AssetInvocation("orders", "reserve", { sku: "A-1", qty: "2" }, submission), "5m");
+    await until(() => ran.length === 2 || connector.repeated > 0, 15_000);
+    assert.deepEqual(ran, [`unavailable:${submission}`, `ran:${submission}`], "the resend was judged again and ran");
+    assert.equal(connector.repeated, 0);
+    await until(() => resultsFor(page, submission).some((r) => r.ok));
+
+    space.write(new AssetInvocation("orders", "reserve", { sku: "A-1", qty: "2" }, submission), "5m");
+    await until(() => connector.repeated === 1, 15_000);
+    assert.deepEqual(provider.reserved, [submission], "the answer that ran is remembered: the submission landed once");
+
+    const failed = await invoke(space, card, "reserve", { sku: "BAD" }, { timeoutMillis: 15_000, invocationId: "submit-2" });
+    assert.equal(failed?.error, "target-error");
+    assert.ok(leaseOf("submit-2") > 5_000, "a final failure keeps its 30 s lease");
+    space.write(new AssetInvocation("orders", "reserve", { sku: "BAD" }, "submit-2"), "5m");
+    await until(() => connector.repeated === 2, 15_000);
+    assert.equal(ran.filter((r) => r.startsWith("failed:")).length, 1, "a final failure is remembered: no second run");
   } finally {
     await stop();
   }

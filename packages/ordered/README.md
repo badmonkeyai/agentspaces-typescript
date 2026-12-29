@@ -7,8 +7,8 @@ later). Byte for byte the Java voter's frames, so a mixed fleet of Java
 and Node voters elects, replicates, and commits as one log.
 
 **Architecture position.** Layer 4, capabilities, in TypeScript. SPEC §8 (`aspace:cap/ordered-log`),
-§7.4 (ORDERED takes). TECH-SPEC §10.2. The Raft *client* — submitting a claim through the
-log from any residency — lives in the core (`capabilities.OrderedLog`); this package is the voter.
+§7.4 (ORDERED takes). TECH-SPEC §10.2. The Raft *client* (submitting a claim through the
+log from any residency) lives in the core (`capabilities.OrderedLog`); this package is the voter.
 
 ## Using it
 

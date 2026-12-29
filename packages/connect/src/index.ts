@@ -41,7 +41,7 @@ export type { AssetProvider, Change, InvokeResult, ItemsResult, MaterializingAss
 export { invokeScope, scopeAuthorizer, scopeName } from "./authorizer.js";
 export type { Authorizer, Operation } from "./authorizer.js";
 export { ANSWER_RETRIES, ASSET_CARD_TYPE, CAPPED_ANSWER_LEASE_MS, ConnectorRuntime, DEFAULT_DATA_SPACE,
-  INLINE_PAYLOAD_LIMIT } from "./runtime.js";
+  INLINE_PAYLOAD_LIMIT, NOT_FINAL_RESULT_LEASE_MS, notFinal } from "./runtime.js";
 export * as hitl from "./hitl.js";
 export { ApprovalGate } from "./hitl.js";
 export type { ConnectorOptions } from "./runtime.js";

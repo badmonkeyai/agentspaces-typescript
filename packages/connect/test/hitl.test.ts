@@ -28,7 +28,7 @@ import test from "node:test";
 import { Identity, MemoryNetwork, Peer, Space, Template, eq, settle } from "@agentspaces/client";
 import type { wire } from "@agentspaces/client";
 import { ASSET_CARD_TYPE, ASSET_INVOKE_CAPABILITY, ApprovalGate, AssetInvocation, AssetInvocationResult,
-  ConnectorRuntime, DATA_QUERY_CAPABILITY, assetCard, assetCards, hitl, invoke, invokeResult,
+  ConnectorRuntime, DATA_QUERY_CAPABILITY, assetCard, assetCards, hitl, invoke, invokeFailed, invokeResult,
   queryResult } from "../src/index.js";
 import type { AssetProvider, StringMap } from "../src/index.js";
 
@@ -210,6 +210,82 @@ test("a pending approval is judged again on a retry under the same id and runs o
     space.write(new AssetInvocation("claims", "pay", pay, "ask-1-again"), "5m");
     await until(() => runtime.repeated === 2, 15_000);
     assert.equal(provider.ran.length, 1, "a used refusal is still remembered");
+  } finally {
+    await runtime.close();
+    closeListener();
+    for (const p of [hub, deskPeer, agent]) {
+      p.close();
+    }
+  }
+});
+
+test("an approval is given back when the provider's answer is not final, and a final one uses it once", async () => {
+  // Owner approved 2026-12-28: an approved write resent under <ask>-approved whose provider answered `unavailable` ran
+  // nothing, so the gate gives the approval back and the resend runs on it, once. Before, the gate had used the approval
+  // up before the provider ran, and the resend was refused approval-used.
+  const net = new MemoryNetwork();
+  const hub = new Peer(Identity.generate(), GROUP);
+  hub.endpoints.push({ transport: "mem", address: "hub:3", priority: 0 });
+  const closeListener = await net.listen("hub:3", (channel) => hub.acceptChannel(channel));
+  const deskPeer = new Peer(Identity.generate(), GROUP);
+  const agent = new Peer(Identity.generate(), GROUP);
+  const desk = deskCard(deskPeer.identity.peerId, deskPeer.now());
+  const base = claims(String(desk["id"]));
+  let ready = false;
+  const provider: AssetProvider & { ran: string[] } = { ...base, invoke: (asset, operation, params, invocationId) => {
+    if (params["claim"] === "BAD") {
+      base.ran.push(`failed:${invocationId}`);
+      return invokeFailed("target-error", "target", "the claim is closed");
+    }
+    if (!ready) {
+      base.ran.push(`unavailable:${invocationId}`);
+      return invokeFailed("unavailable", "provider", "the replica is still catching up");
+    }
+    return base.invoke!(asset, operation, params, invocationId);
+  } };
+  const gate = new ApprovalGate(() => assetCards(hub), (d) => new Space(hub, hitl.spaceOf(d), null, "gate"));
+  const runtime = new ConnectorRuntime(hub, provider, { connectorName: "ts-claims", pollTimeout: 200, approvalGate: gate,
+    log: () => undefined });
+  hub.pullAds();
+  runtime.start();
+  for (const member of [deskPeer, agent]) {
+    member.registerDialer(net.dialer());
+    await member.connectAny([{ host: "hub", port: 3, scheme: "mem" }]);
+    member.pullSpace("data");
+    member.pullAds();
+  }
+  deskPeer.publishAd(ASSET_CARD_TYPE, desk);
+  try {
+    await until(() => assetCards(agent, "claims").length === 1 && assetCards(hub, "claims-desk").length === 1);
+    const card = assetCards(agent, "claims")[0]!;
+    const space = new Space(agent, "data", null, "feed");
+    const deskSpace = new Space(deskPeer, "data", null, "desk");
+    const pay = { claim: "C-9", amount: "40.00", approval: "ask-1" };
+    const bad = { claim: "BAD", amount: "5.00", approval: "ask-2" };
+    decide(deskSpace, "ask-1", "approved", pay);
+    decide(deskSpace, "ask-2", "approved", bad);
+    await until(() => ["ask-1", "ask-2"].every((id) =>
+      hitl.decided(new Space(hub, "data"), deskPeer.identity.peerId, id) !== null));
+    const results = (id: string) => new Space(agent, "data").entries(new Template<Dict>(AssetInvocationResult.schema,
+      { invocationId: eq(id) })).map((e) => AssetInvocationResult.from(e.value));
+
+    const retryId = "ask-1-approved";
+    const first = await invoke(space, card, "pay", pay, { timeoutMillis: 15_000, invocationId: retryId });
+    assert.equal(first?.error, "unavailable");
+    ready = true;
+    space.write(new AssetInvocation("claims", "pay", pay, retryId), "5m");
+    await until(() => results(retryId).some((r) => r.error !== "unavailable"), 15_000);
+    const resent = results(retryId).find((r) => r.error !== "unavailable")!;
+    assert.equal(resent.ok, true, `the resend runs on the approval given back: ${resent.error} ${JSON.stringify(resent.result)}`);
+    assert.deepEqual(provider.ran, [`unavailable:${retryId}`, `pay:${retryId}`], "the write landed once");
+    const again = await invoke(space, card, "pay", pay, { timeoutMillis: 15_000, invocationId: "ask-1-again" });
+    assert.equal(again?.error, "approval-used", "the run used the approval");
+
+    const failed = await invoke(space, card, "pay", bad, { timeoutMillis: 15_000, invocationId: "ask-2-approved" });
+    assert.equal(failed?.error, "target-error");
+    const reused = await invoke(space, card, "pay", bad, { timeoutMillis: 15_000, invocationId: "ask-2-again" });
+    assert.equal(reused?.error, "approval-used", "a final error used the approval once");
+    assert.equal(provider.ran.length, 3);
   } finally {
     await runtime.close();
     closeListener();

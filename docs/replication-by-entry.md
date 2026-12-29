@@ -1,7 +1,5 @@
 # Replication by entry (v0.1.35)
 
-Written for: TypeScript and JavaScript developers who build with @agentspaces/client.
-
 From 0.7.0 a member repairs a space by entry instead of by its whole text digest. The client implements SPEC annex
 I.6 (`wire.ae=2`), the per-entry horizon of SPEC §7.3 (`wire.horizon=1`), and the renewal rule of SPEC §7.2. Nothing
 changes in how you write, read, take or watch.

@@ -1,6 +1,6 @@
 # @agentspaces/client (TypeScript)
 
-**AgentSpaces for TypeScript and JavaScript**, from Bad Monkey AI. One portable core runs a peer of a peer-to-peer fleet on Node, in a browser, in Web and Cloudflare Workers, Deno, and Bun, with agents written as decorated methods and entries as classes.
+**AgentSpaces for TypeScript and JavaScript.** AgentSpaces is Bad Monkey AI's open-source peer-to-peer coordination framework for AI agents and services, and in this client one portable core runs its peers on Node, in a browser, in Web and Cloudflare Workers, Deno, and Bun, with agents written as decorated methods and entries as classes.
 
 ## Quick start: build your first agent in TypeScript
 
@@ -123,14 +123,15 @@ The [documents](docs/README.md) add the rest: the three tested walk-throughs und
 npm install @agentspaces/client @agentspaces/node
 ```
 
-Until the packages are on npm, install them from a clone: `npm install /path/to/agentspaces-typescript /path/to/agentspaces-typescript/packages/node`. [About @agentspaces/client](docs/about.md) lists the packages.
+[About @agentspaces/client](docs/about.md) lists the packages.
 
 ## Where to read next
 
-1. **[The developer guide](https://www.badmonkey.ai/agentspaces/developer-guide.html#ol-typescript)**: its TypeScript and JavaScript sections map this client onto the Java chapters.
-2. **[The TypeScript guide](https://www.badmonkey.ai/agentspaces/typescript-guide.html)**: a newcomer's walk from a first agent to the browser host, Workers cells, and values that change.
+1. **[TypeScript in the developer guide](https://badmonkey.ai/agentspaces/developer-guide-other-languages.html#ol-typescript)**: its TypeScript and JavaScript sections map this client onto the Java chapters.
+2. **[The TypeScript guide](https://badmonkey.ai/agentspaces/typescript-guide.html)**: a newcomer's walk from a first agent to the browser host, Workers cells, and values that change.
 3. **[The examples](https://github.com/badmonkeyai/AgentSpaces/tree/main/examples)**: the core's numbered examples, several with TypeScript workers and Node voters.
-4. **[The documents](docs/README.md)**: everything this README leaves out, one topic per document, each with the reader it is written for.
+4. **[The AgentSpaces packages map](https://badmonkey.ai/agentspaces/packages.html)**: every open package on one page, by layer and language, with its guides and repository.
+5. **[The documents](docs/README.md)**
 
 ## License
 

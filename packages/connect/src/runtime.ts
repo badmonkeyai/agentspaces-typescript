@@ -109,6 +109,21 @@ export const ANSWER_RETRIES = 3;
  */
 export const CAPPED_ANSWER_LEASE_MS = 2_000;
 
+/**
+ * The lease of an invocation result that is not final (`notFinal`), as Java's `NOT_FINAL_RESULT_LEASE`: long enough
+ * to reach the requester, short enough that a retry under the same id soon reaches the source again (task 13982aba).
+ */
+export const NOT_FINAL_RESULT_LEASE_MS = 5_000;
+
+/**
+ * Whether an invocation result ran nothing and is not final, so it is not remembered for a retry under the same id:
+ * `approval-pending` (srad/replica-caught-up.md §20) and `unavailable` (SPEC §6.1a: the provider cannot answer now
+ * and the asker may try again), as Java's `ConnectorRuntime.notFinal`.
+ */
+export function notFinal(result: AssetInvocationResult): boolean {
+  return !result.ok && (result.error === "approval-pending" || result.error === "unavailable");
+}
+
 /** One live query result this connector wrote, so a source change can withdraw it (CC-L-09). */
 type Issued = { entryId: string; until: number };
 
@@ -537,7 +552,9 @@ export class ConnectorRuntime {
     const allowed = this.invokeOpsByAsset.get(invocation.asset) ?? new Set<string>();
     let result: AssetInvocationResult;
     let approvalWhy: string | null = null;
-    let refusedBy = true;
+    // the gate and card a call is admitted under are the ones that settle its approval
+    const approvals = this.approvals;
+    const approvalCard = this.cardsByAsset.get(invocation.asset);
     if (!allowed.has(invocation.operation)) {
       this.refused += 1;
       result = AssetInvocationResult.refused(invocation, "unknown-operation", "invoke-ops",
@@ -550,7 +567,8 @@ export class ConnectorRuntime {
       result = AssetInvocationResult.refused(invocation, "refused-scope",
         scopeName("CONNECTOR_INVOKE", invokeScope(invocation.asset, invocation.operation)),
         `requester ${requester ?? "unknown"} is not permitted to invoke '${invocation.operation}' on '${invocation.asset}'`);
-    } else if ((approvalWhy = this.approvalRefusal(invocation)) !== null) {
+    } else if ((approvalWhy = approvals === null || approvalCard === undefined ? null
+        : approvals.admit(approvalCard, invocation)) !== null) {
       // SPEC §6.1a conventions (v0.1.38): the source gate, once the requester may call the operation at all; an
       // approval is used up only by a call that passes
       this.refused += 1;
@@ -559,22 +577,26 @@ export class ConnectorRuntime {
         (colon > 0 ? approvalWhy.slice(0, colon) : "approval-required") as InvokeError,
         HITL_KEY + invocation.operation, approvalWhy);
     } else {
-      refusedBy = false;
-      result = await this.run(invocation);
+      let ran: AssetInvocationResult | null = null;
+      try {
+        ran = await this.run(invocation);
+        this.remember(id, ran);
+      } finally {
+        // remembered first, so a resend meanwhile is pending here, never approval-used: an answer that is not final
+        // (unavailable) gives the approval back and the resend runs on it; a final one, or none, leaves it used
+        // (owner approved 2026-12-28)
+        if (approvals !== null && approvalCard !== undefined) {
+          approvals.settle(approvalCard, invocation, ran === null || !notFinal(ran));
+        }
+      }
+      this.finish(taken, ran);
+      return;
     }
-    if (refusedBy) {
-      // MNT-03: a refusal says which rule refused and how long the judgement took
-      this.log(`invocation ${id} of ${invocation.asset}#${invocation.operation} refused: ${result.error} `
-        + `(rule ${String(result.result["rule"] ?? "")}, ${(performance.now() - started).toFixed(2)} ms)`);
-    }
+    // MNT-03: a refusal says which rule refused and how long the judgement took
+    this.log(`invocation ${id} of ${invocation.asset}#${invocation.operation} refused: ${result.error} `
+      + `(rule ${String(result.result["rule"] ?? "")}, ${(performance.now() - started).toFixed(2)} ms)`);
     this.remember(id, result);
     this.finish(taken, result);
-  }
-
-  /** Why the source gate refuses the call, or null when no gate is set, the asset is not this connector's, or it passes. */
-  private approvalRefusal(invocation: AssetInvocation): string | null {
-    const card = this.cardsByAsset.get(invocation.asset);
-    return this.approvals === null || card === undefined ? null : this.approvals.refusal(card, invocation);
   }
 
   private async run(invocation: AssetInvocation): Promise<AssetInvocationResult> {
@@ -597,9 +619,13 @@ export class ConnectorRuntime {
       outcome.result, outcome.ok ? null : (outcome.error ?? "target-error" as InvokeError));
   }
 
-  /** Writes the result (leased for the asset's freshness window, or the error lease) and completes the take. */
+  /**
+   * Writes the result and completes the take: leased for the asset's freshness window when it succeeded,
+   * `NOT_FINAL_RESULT_LEASE_MS` when it is not final (`notFinal`), else the error lease.
+   */
   private finish(taken: Taken<Dict>, result: AssetInvocationResult): void {
-    const lease = result.ok ? this.freshnessByAsset.get(result.asset) ?? this.defaultFreshness : this.errorLease;
+    const lease = result.ok ? this.freshnessByAsset.get(result.asset) ?? this.defaultFreshness
+      : notFinal(result) ? NOT_FINAL_RESULT_LEASE_MS : this.errorLease;
     try {
       taken.complete(result, lease);
     } catch (e) {
@@ -619,9 +645,12 @@ export class ConnectorRuntime {
   }
 
   private remember(id: string, result: AssetInvocationResult): void {
-    if (!result.ok && result.error === "approval-pending") {
+    if (notFinal(result)) {
       // srad/replica-caught-up.md §20, as Java's: a pending approval ran nothing and is not final, so a retry under
-      // the same id is judged again and runs once the approval arrives
+      // the same id is judged again and runs once the approval arrives. The same for unavailable (SPEC §6.1a: the
+      // provider cannot answer now and the asker may try again), such as a records provider whose replica still
+      // catches up: remembered, every resend of one submission was answered unavailable for a day and the write
+      // never landed (task 13982aba)
       return;
     }
     const now = this.peer.now();
